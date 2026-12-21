@@ -116,7 +116,7 @@ def test_json_contract_has_stable_versions_hash_and_source_shape(
     expected_hash = hashlib.sha256(Path(activity_module.__file__).read_bytes()).hexdigest()
     assert payload["schema_version"] == "2.2"
     assert payload["collector"]["name"] == "codex-session-analysis"
-    assert payload["collector"]["version"] == "2.2.1"
+    assert payload["collector"]["version"] == "3.1.0"
     assert payload["collector"]["script_sha256"] == expected_hash
     assert re.fullmatch(r"[0-9a-f]{64}", expected_hash)
     assert set(payload["diagnostics"]["sources"]) == {
@@ -410,7 +410,10 @@ def test_locator_defaults_to_safe_sources_and_returns_task_candidates(
     )
 
     assert payload["mode"] == "locate"
+    assert payload["schema_version"] == "3.0"
     assert payload["sources_enabled"] == ["history", "sessions", "rollout_summaries"]
+    assert "history" not in payload
+    assert "sessions" not in payload
     assert payload["locator"]["query"] == {
         "term_count": 1,
         "terms_included": False,
@@ -422,11 +425,23 @@ def test_locator_defaults_to_safe_sources_and_returns_task_candidates(
     assert candidate["session_id"] == selected_id
     assert candidate["hit_kinds"] == ["user_message"]
     assert candidate["tasks"][0]["turn_id"] == f"turn-{selected_id}"
-    assert [item["session_id"] for item in payload["history"]] == [selected_id]
-    assert len(payload["rollout_summaries"]) == 1
     assert payload["diagnostics"]["sources"]["git"]["skipped_reason"] == "source_filter"
     assert payload["diagnostics"]["sources"]["notes"]["skipped_reason"] == "source_filter"
     assert "UNRELATED_LOCATOR_SENTINEL" not in json.dumps(payload)
+
+    # Explicit `--schema 2.2` keeps legacy `history` and `rollout_summaries` fields intact.
+    legacy_args = report_args(
+        activity_module,
+        synthetic_layout,
+        scope="global",
+        mode="locate",
+        match_terms=("needle-locator",),
+    )
+    legacy_args.schema = "2.2"
+    legacy_payload = activity_module.build_payload(legacy_args)
+    assert legacy_payload["schema_version"] == "2.2"
+    assert [item["session_id"] for item in legacy_payload["history"]] == [selected_id]
+    assert len(legacy_payload["rollout_summaries"]) == 1
 
     markdown = render_markdown(activity_module, payload)
     assert "# Codex Session Locator" in markdown
@@ -462,7 +477,7 @@ def test_version_reports_collector_and_schema(
     with pytest.raises(SystemExit) as exc_info:
         activity_module.parse_args(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "codex-session-analysis 2.2.1 (schema 2.2)"
+    assert capsys.readouterr().out.strip() == "codex-session-analysis 3.1.0 (schema 2.2)"
 
 
 def test_legacy_and_modern_calls_separate_records_invocations_and_workdirs(

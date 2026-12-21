@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly lossless Zstd cold-archiving of AI sessions older than 30 days
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=session-archive.service
+
+[Install]
+WantedBy=timers.target

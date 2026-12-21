@@ -1,0 +1,12 @@
+[Unit]
+Description=Lossless Zstd cold-archive for AI sessions older than 30 days (Codex, Claude, AGY)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=200%
+ExecStart=%h/.local/bin/session-archive archive --older-than-days 30 --level 10 --threads 2 --apply
+StandardOutput=journal
+StandardError=journal

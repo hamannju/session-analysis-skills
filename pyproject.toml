@@ -1,0 +1,24 @@
+[project]
+name = "session-analysis"
+version = "3.0.0"
+description = "Single-owner repository for AGY, Codex, and Claude session-analysis skills and shared privacy/CLI core."
+requires-python = ">=3.10"
+dependencies = [
+    "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+fast = [
+    "orjson>=3.10",
+]
+
+[dependency-groups]
+dev = [
+    "orjson>=3.10",
+    "pytest>=8.0",
+    "pyyaml>=6.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

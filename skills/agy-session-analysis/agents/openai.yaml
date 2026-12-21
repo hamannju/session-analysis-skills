@@ -1,0 +1,4 @@
+interface:
+  display_name: "AGY Session Analysis"
+  short_description: "Read-only Antigravity CLI (agy) session locator, evidence collector, and paginated reader."
+  default_prompt: "Use $agy-session-analysis to analyze local Antigravity CLI (agy) sessions over the requested date range."

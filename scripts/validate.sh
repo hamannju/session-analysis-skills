@@ -9,7 +9,6 @@ repo_root=$(
   cd -- "${script_dir}/.." && pwd
 )
 
-skill_dir="${repo_root}/skills/codex-session-analysis"
 codex_root="${CODEX_HOME:-${HOME}/.codex}"
 default_validator="${codex_root}/skills/.system/skill-creator/scripts/quick_validate.py"
 bundled_validator="${script_dir}/quick_validate_skill.py"
@@ -30,14 +29,22 @@ if [[ ! -f "${validator}" ]]; then
   exit 1
 fi
 
-uv run --with pyyaml python "${validator}" "${skill_dir}"
-uv run --with ruff ruff check \
-  "${bundled_validator}" \
-  "${skill_dir}/scripts/extract_codex_session_evidence.py" \
-  "${repo_root}/tests/codex_session_analysis"
-uv run --with tzdata python \
-  "${skill_dir}/scripts/extract_codex_session_evidence.py" --help >/dev/null
-uv run --with pytest --with tzdata pytest -q \
-  "${repo_root}/tests/codex_session_analysis"
+for skill in codex-session-analysis claude-session-analysis agy-session-analysis session-analysis; do
+  uv run --with pyyaml python "${validator}" "${repo_root}/skills/${skill}"
+done
+
+uv run --with pyyaml python "${repo_root}/scripts/sync_shared_core.py" --check
+uv run --with pyyaml python "${repo_root}/scripts/verify_governance.py"
+
+for cli in \
+  "${repo_root}/skills/codex-session-analysis/scripts/extract_codex_session_evidence.py" \
+  "${repo_root}/skills/claude-session-analysis/scripts/extract_claude_session_evidence.py" \
+  "${repo_root}/skills/agy-session-analysis/scripts/extract_agy_session_evidence.py" \
+  "${repo_root}/skills/session-analysis/scripts/session_timeline.py" \
+  "${repo_root}/scripts/session_archive.py"; do
+  uv run --with tzdata python "${cli}" --help >/dev/null
+done
+
+uv run --with pytest --with tzdata --with pyyaml --with orjson pytest -q "${repo_root}/tests"
 
 git -C "${repo_root}" diff --check

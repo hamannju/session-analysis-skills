@@ -1,0 +1,4 @@
+interface:
+  display_name: "Claude Session Analysis"
+  short_description: "Analyze local Claude Code work and session evidence"
+  default_prompt: "Use $claude-session-analysis to analyze local Claude Code work over the requested date range."
