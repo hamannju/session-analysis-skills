@@ -20,15 +20,16 @@ User Request
 ## Fast Deterministic Timeline Runner (Default Entrypoint)
 Run all 3 harnesses in parallel with one unified schema and deduplicated Git commits:
 ```bash
-uv run --no-project --with tzdata -- python scripts/session_timeline.py \
+uv run --no-project --with tzdata --with orjson -- python scripts/session_timeline.py \
   --mode locate --scope global --start YYYY-MM-DD --end YYYY-MM-DD --match "<term>" --format json
 ```
-Pass `--mode evidence` for full chronological cross-harness synthesis (add `--exclude-agy-session-id <current-id>` when running from AGY, `--no-cache` to bypass `~/.cache/session-analysis/index.sqlite`).
+- Omit `--match` in `--mode locate --start ... --end ...` for a slim recent sessions list across all harnesses; use `--format text` for compact LLM-readable output.
+- Pass `--mode evidence` for full chronological cross-harness synthesis (add `--exclude-agy-session-id <current-id>` when running from AGY, `--no-cache` to bypass `~/.cache/session-analysis/index.sqlite`).
 
 ## Cold Archive (>30d, `.jsonl.zst` / `.tar.zst`) — Always Check Historical Data via CLI
 - **Important for LLMs:** Sessions older than 30 days are moved losslessly (SHA-256 verified, never deleted) into `~/.local/share/session-archive/{codex,claude,agy}` (e.g. via weekly `session-archive.timer`). NEVER assume missing uncompressed files in `~/.codex`, `~/.claude`, or `~/.gemini` mean sessions are missing!
 - `session_timeline.py` and all 3 sibling collectors **automatically fetch both live and archived sessions** (`"storage": "archived_zst"`). Never pass `--no-archive` when analyzing ranges `>30d` (override path with `--archive-dir <path>`).
-- Lifecycle & unpack CLI (`session-archive` / `scripts/session_archive.py`):
+- Lifecycle & unpack CLI (`session-archive` on `PATH` / `~/.local/bin/session-archive`):
   - `session-archive status` — Hot vs Cold-Eligible vs Archived footprint
   - `session-archive archive --older-than-days 30 [--apply]` — lossless Zstd archive (dry-run without `--apply`)
   - `session-archive restore <session-id-or-prefix> [--apply]` — unpack 1:1 to native store for `--resume` or raw artifact access (keeps archive copy by default)

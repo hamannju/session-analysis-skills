@@ -24,20 +24,20 @@ uv run --no-project --with tzdata --with orjson -- python "$SCRIPT" \
   --start YYYY-MM-DD --end YYYY-MM-DD --match "<term>" \
   --exclude-session-id <self-id> --format json --output /tmp/agy-locate.json
 ```
-- Sidecar index lives under `~/.cache/session-analysis/index.sqlite` (`--no-cache` to bypass; `--with orjson` optional).
+- Omit `--match` in `--mode locate` for a slim recent sessions list; pass `--regex` for regex matching or `--format text` for compact output. Sidecar index lives under `~/.cache/session-analysis/index.sqlite` (`--no-cache` to bypass).
 
 ### 2. Read (paginated transcript + `ERROR_MESSAGE` + swarm board + safe tool outline)
 ```bash
-uv run --no-project --with tzdata -- python "$SCRIPT" \
+uv run --no-project --with tzdata --with orjson -- python "$SCRIPT" \
   --mode read --session-id <uuid-or-prefix> \
   --page 1 --page-size 25 --format json
 ```
-- `--include-tool-outline` is **on by default** (shell-arg-ban enforced; pass `--text-only` to omit tool outlines, `--match "<term>"` for intra-session search).
-- Without `--output`, stdout is pure JSON and the 3-line summary + `NEXT:` command print to stderr.
+- `--include-tool-outline` is **on by default** (shell-arg-ban enforced; `--text-only` omits tool outlines). Ergonomics: `--format text`, `--tail N`, `--kinds user|assistant|tool|error|swarm`, `--match "<term>"` (with `--regex`), and `--read-artifact <name>` (reads brain `.md`/`.txt`/`.json` directly from live or `.tar.zst` archives).
+- Without `--output`, stdout is pure JSON (or compact text with `--format text`) and the 3-line summary + `NEXT:` command print to stderr.
 
 ### 3. Evidence (full T0-fenced inventory, batch clusters, swarm & artifacts)
 ```bash
-uv run --no-project --with tzdata -- python "$SCRIPT" \
+uv run --no-project --with tzdata --with orjson -- python "$SCRIPT" \
   --mode evidence --scope project --project-root /path/to/repo \
   --start YYYY-MM-DD --end YYYY-MM-DD \
   --exclude-session-id <self-id> --format markdown --output /tmp/agy-evidence.md

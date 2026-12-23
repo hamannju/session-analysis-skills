@@ -49,6 +49,8 @@ def test_all_four_skills_pass_quick_validate_skill() -> None:
         assert proc.returncode == 0, f"{name} failed quick_validate_skill: {proc.stdout} {proc.stderr}"
 
 
+
+
 def test_all_three_collectors_succeed_on_strict_readonly_0o555_0o444_stores(tmp_path: Path) -> None:
     """Prove ZERO write attempts against read-only (`0o555`/`0o444`) session stores."""
     if os.name == "nt":

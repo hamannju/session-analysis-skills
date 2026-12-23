@@ -12,7 +12,7 @@ import re
 import shlex
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
@@ -27,22 +27,28 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from _common import (  # noqa: E402
+    ArchiveCorruptError,
     SidecarIndexCache,
     atomic_write_text,
     bounded_map,
     build_pagination,
     build_summary_lines,
+    compile_match_predicate,
     compute_bundle_sha256,
     emit_cli_output,
     file_contains_any_ascii_term,
     format_iso_utc,
-    is_blocked_store_path,
+    format_locate_text,
+    format_read_records_text,
+    is_blocked_or_sentinel_path,
     is_jsonl_or_zst_path,
     is_null_byte_corrupted,
     is_zst_path,
     loads_json,
+    normalize_record_kind,
     open_binary_maybe_zst,
     parse_iso_timestamp,
+    parse_kinds_filter,
     read_bytes_maybe_zst,
     redact_record_text,
     redact_text,
@@ -51,6 +57,7 @@ from _common import (  # noqa: E402
     resolve_timezone,
     sanitize_display_path,
     sanitize_text,
+    sanitize_title,
     should_enable_prefilter,
     should_suppress_record,
     strip_jsonl_suffix,
@@ -76,6 +83,8 @@ KNOWN_TYPES = {
     "ai-title",
     "custom-title",
     "agent-name",
+    "agent-setting",
+    "agent-color",
     "queue-operation",
     "cost-state",
     "pr-link",
@@ -87,51 +96,121 @@ KNOWN_TYPES = {
     "frame-link",
     "artifact-comment-monitor",
     "artifact-autoreact-ledger",
-    # Claude Code 2.1.296+ wire/telemetry/bridge metadata types.
+    # Claude Code 2.1.296+ / 2.1.355+ wire/telemetry/bridge metadata types.
     "api-request",
     "api-request-blob",
     "api-request-shape",
+    "api-request-route",
+    "api-request-metrics",
+    "api-request-timing",
     "data-flow-records",
     "data-flow-incomplete",
     "bridge-session",
     "derived-from",
     "session-owner",
     "tools-used",
+    "attribution-snapshot",
+    "tag",
+    "worktree-state",
 }
-FAST_SKIP_TYPE_MARKERS = (
-    b'"type":"api-request-blob"',
-    b'"type": "api-request-blob"',
-    b'"type":"api-request-shape"',
-    b'"type": "api-request-shape"',
-    b'"type":"api-request"',
-    b'"type": "api-request"',
-    b'"type":"data-flow-records"',
-    b'"type": "data-flow-records"',
-    b'"type":"data-flow-incomplete"',
-    b'"type": "data-flow-incomplete"',
+METADATA_ONLY_TYPES = frozenset(
+    {
+        "mode",
+        "permission-mode",
+        "atis-latch",
+        "file-history-snapshot",
+        "file-history-delta",
+        "last-prompt",
+        "ai-title",
+        "custom-title",
+        "agent-name",
+        "agent-setting",
+        "agent-color",
+        "cost-state",
+        "pr-link",
+        "continued-in",
+        "fork-context-ref",
+        "summary",
+        "frame-link",
+        "artifact-comment-monitor",
+        "artifact-autoreact-ledger",
+        "api-request",
+        "api-request-blob",
+        "api-request-shape",
+        "api-request-route",
+        "api-request-metrics",
+        "api-request-timing",
+        "data-flow-records",
+        "data-flow-incomplete",
+        "bridge-session",
+        "derived-from",
+        "session-owner",
+        "tools-used",
+        "attribution-snapshot",
+        "tag",
+        "worktree-state",
+    }
 )
-LOCATE_SKIP_TYPE_MARKERS = FAST_SKIP_TYPE_MARKERS + (
-    b'"type":"attachment"',
-    b'"type": "attachment"',
-    b'"type":"progress"',
-    b'"type": "progress"',
-    b'"type":"file-history-snapshot"',
-    b'"type": "file-history-snapshot"',
-    b'"type":"file-history-delta"',
-    b'"type": "file-history-delta"',
-    b'"type":"queue-operation"',
-    b'"type": "queue-operation"',
-    b'"type":"artifact-autoreact-ledger"',
-    b'"type": "artifact-autoreact-ledger"',
-    b'"type":"artifact-comment-monitor"',
-    b'"type": "artifact-comment-monitor"',
-    b'"type":"frame-link"',
-    b'"type": "frame-link"',
-    b'"type":"tool_result"',
-    b'"type": "tool_result"',
+FAST_SKIP_TYPES = frozenset(
+    {
+        "api-request",
+        "api-request-blob",
+        "api-request-shape",
+        "api-request-route",
+        "data-flow-records",
+        "data-flow-incomplete",
+    }
 )
-_FAST_SKIP_RE = re.compile(b"|".join(re.escape(m) for m in FAST_SKIP_TYPE_MARKERS))
-_LOCATE_SKIP_RE = re.compile(b"|".join(re.escape(m) for m in LOCATE_SKIP_TYPE_MARKERS))
+LOCATE_SKIP_TYPES = FAST_SKIP_TYPES | frozenset(
+    {
+        "attachment",
+        "progress",
+        "file-history-snapshot",
+        "file-history-delta",
+        "queue-operation",
+        "artifact-autoreact-ledger",
+        "artifact-comment-monitor",
+        "frame-link",
+    }
+)
+FAST_SKIP_TYPE_MARKERS = tuple(
+    marker
+    for t in sorted(FAST_SKIP_TYPES)
+    for marker in (f'"type":"{t}"'.encode(), f'"type": "{t}"'.encode())
+)
+LOCATE_SKIP_TYPE_MARKERS = tuple(
+    marker
+    for t in sorted(LOCATE_SKIP_TYPES)
+    for marker in (f'"type":"{t}"'.encode(), f'"type": "{t}"'.encode())
+)
+_FAST_SKIP_HINT_RE = re.compile(b"|".join(re.escape(m) for m in FAST_SKIP_TYPE_MARKERS))
+_LOCATE_SKIP_HINT_RE = re.compile(
+    b"|".join(
+        re.escape(m)
+        for m in LOCATE_SKIP_TYPE_MARKERS
+        + (b'"type":"tool_result"', b'"type": "tool_result"')
+    )
+)
+_HEAD_TYPE_RE = re.compile(
+    rb'^(?:\xef\xbb\xbf)?\s*\{\s*"type"\s*:\s*"([A-Za-z0-9_-]{1,64})"'
+)
+_TAIL_TYPE_RE = re.compile(
+    rb'(?:^|[^\\]),\s*"type"\s*:\s*"([A-Za-z0-9_-]{1,64})"\s*\}\s*$'
+)
+_TOOL_RESULT_MARKER_RE = re.compile(rb'"type"\s*:\s*"tool_result"')
+_TEXT_BLOCK_MARKER_RE = re.compile(rb'"type"\s*:\s*"text"')
+_CONTENT_ARRAY_RE = re.compile(rb'"content"\s*:\s*\[')
+_RAW_TIMESTAMP_RE = re.compile(
+    rb'"timestamp"\s*:\s*"([0-9]{4}-[0-9]{2}-[0-9]{2}T[^"\r\n]{4,40})"'
+)
+_BASH_CD_OR_GIT_C_RE = re.compile(r"\bcd\s|\bgit\s+-C\s")
+_BASH_TOKEN_RE = re.compile(
+    r"(&&|\|\||[;|\n])"
+    r"|(#[^\n]*)"
+    r"|((?:'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|[^\s;&|\n'\"\\#])(?:'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|[^\s;&|\n'\"\\])*)"
+    r"|(['\"])"
+)
+_BASH_MAX_SCAN_CHARS = 4096
 KNOWN_SYSTEM = {
     "turn_duration",
     "compact_boundary",
@@ -151,6 +230,231 @@ KNOWN_SYSTEM = {
 MAX_LINE_BYTES = 16 * 1024 * 1024
 MAX_REFS = 24
 MAX_FILES_PER_TURN = 100
+
+
+def _scan_top_level_type_prefix(raw: bytes, limit: int = 2048) -> str | None:
+    """Find top-level JSON `"type": "<str>"` strictly at brace depth 1 within `raw[:limit]`."""
+    buf = raw[3:limit] if raw.startswith(b"\xef\xbb\xbf") else raw[:limit]
+    n = len(buf)
+    i = 0
+    while i < n and buf[i] in (0x20, 0x09, 0x0A, 0x0D):
+        i += 1
+    if i >= n or buf[i] != 0x7B:  # '{'
+        return None
+    depth = 0
+    in_str = False
+    escape = False
+    expect_key = False
+    while i < n:
+        b = buf[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif b == 0x5C:  # '\'
+                escape = True
+            elif b == 0x22:  # '"'
+                in_str = False
+            i += 1
+            continue
+        if b == 0x7B:  # '{'
+            depth += 1
+            if depth == 1:
+                expect_key = True
+            i += 1
+        elif b == 0x7D:  # '}'
+            depth -= 1
+            if depth <= 0:
+                return None
+            i += 1
+        elif b == 0x5B:  # '['
+            depth += 1
+            i += 1
+        elif b == 0x5D:  # ']'
+            depth -= 1
+            i += 1
+        elif b == 0x2C:  # ','
+            if depth == 1:
+                expect_key = True
+            i += 1
+        elif b == 0x22:  # '"'
+            if depth == 1 and expect_key:
+                start = i + 1
+                j = start
+                esc = False
+                while j < n:
+                    c = buf[j]
+                    if esc:
+                        esc = False
+                    elif c == 0x5C:
+                        esc = True
+                    elif c == 0x22:
+                        break
+                    j += 1
+                if j >= n:
+                    return None
+                key = buf[start:j]
+                expect_key = False
+                i = j + 1
+                if key == b"type":
+                    while i < n and buf[i] in (0x20, 0x09, 0x0A, 0x0D):
+                        i += 1
+                    if i < n and buf[i] == 0x3A:  # ':'
+                        i += 1
+                        while i < n and buf[i] in (0x20, 0x09, 0x0A, 0x0D):
+                            i += 1
+                        if i < n and buf[i] == 0x22:  # '"'
+                            v_start = i + 1
+                            v_end = v_start
+                            while v_end < n and buf[v_end] != 0x22:
+                                if buf[v_end] == 0x5C:
+                                    return None
+                                v_end += 1
+                            if v_end < n:
+                                try:
+                                    return buf[v_start:v_end].decode("ascii")
+                                except UnicodeDecodeError:
+                                    return None
+                    return None
+            else:
+                in_str = True
+                i += 1
+        else:
+            i += 1
+    return None
+
+
+def _extract_top_level_type(
+    raw: bytes, *, scan_prefix_if_matched: re.Pattern[bytes] | None = None
+) -> str | None:
+    m = _HEAD_TYPE_RE.match(raw)
+    if m is not None:
+        return m.group(1).decode("ascii")
+    tail_start = max(0, len(raw) - 256)
+    m_tail = _TAIL_TYPE_RE.search(raw, tail_start)
+    if m_tail is not None:
+        return m_tail.group(1).decode("ascii")
+    if (
+        scan_prefix_if_matched is None
+        or scan_prefix_if_matched.search(raw, 0, min(len(raw), 2048)) is not None
+    ):
+        return _scan_top_level_type_prefix(raw, 2048)
+    return None
+
+
+def _should_fast_skip_line(raw: bytes, *, locate_mode: bool) -> bool:
+    """Strictly top-level type check for fast-skipping wire/metadata lines with zero false positives."""
+    skip_types = LOCATE_SKIP_TYPES if locate_mode else FAST_SKIP_TYPES
+    hint_re = _LOCATE_SKIP_HINT_RE if locate_mode else _FAST_SKIP_HINT_RE
+    top_type = _extract_top_level_type(raw, scan_prefix_if_matched=hint_re)
+    if top_type in skip_types:
+        return True
+    if (
+        locate_mode
+        and top_type == "user"
+        and _CONTENT_ARRAY_RE.search(raw, 0, min(len(raw), 2048)) is not None
+        and _TOOL_RESULT_MARKER_RE.search(raw) is not None
+        and _TEXT_BLOCK_MARKER_RE.search(raw) is None
+    ):
+        return True
+    return False
+
+
+def _extract_raw_timestamps(raw: bytes) -> list[datetime]:
+    found: list[datetime] = []
+    head = raw[:2048]
+    for m in _RAW_TIMESTAMP_RE.finditer(head):
+        try:
+            ts = event_time(m.group(1).decode("ascii"))
+            if ts is not None:
+                found.append(ts)
+        except UnicodeDecodeError:
+            pass
+    if len(raw) > 2048:
+        tail = raw[max(2048, len(raw) - 2048) :]
+        for m in _RAW_TIMESTAMP_RE.finditer(tail):
+            try:
+                ts = event_time(m.group(1).decode("ascii"))
+                if ts is not None:
+                    found.append(ts)
+            except UnicodeDecodeError:
+                pass
+    if not found and len(raw) > 4096:
+        m = _RAW_TIMESTAMP_RE.search(raw)
+        if m is not None:
+            try:
+                ts = event_time(m.group(1).decode("ascii"))
+                if ts is not None:
+                    found.append(ts)
+            except UnicodeDecodeError:
+                pass
+    return found
+
+
+def _is_excluded_session(
+    session_id: str, excluded_prefixes: tuple[str, ...] | list[str]
+) -> bool:
+    if not excluded_prefixes or not session_id:
+        return False
+    low = session_id.lower()
+    return any(low == ex or low.startswith(ex) for ex in excluded_prefixes)
+
+
+def _unquote_shell_word(word: str) -> str:
+    if "'" not in word and '"' not in word and "\\" not in word:
+        return word
+    out: list[str] = []
+    i = 0
+    n = len(word)
+    while i < n:
+        ch = word[i]
+        if ch == "'":
+            end = word.find("'", i + 1)
+            if end == -1:
+                out.append(word[i + 1 :])
+                break
+            out.append(word[i + 1 : end])
+            i = end + 1
+        elif ch == '"':
+            i += 1
+            while i < n and word[i] != '"':
+                if (
+                    word[i] == "\\"
+                    and i + 1 < n
+                    and word[i + 1] in ('"', "\\", "$", "`", "\n")
+                ):
+                    out.append(word[i + 1])
+                    i += 2
+                else:
+                    out.append(word[i])
+                    i += 1
+            if i < n and word[i] == '"':
+                i += 1
+        elif ch == "\\" and i + 1 < n:
+            out.append(word[i + 1])
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _tokenize_bash_bounded(command: str) -> tuple[list[str], bool]:
+    """Fast C-regex, length-bounded quote-aware shell tokenizer (replaces slow `shlex.shlex`)."""
+    truncated = len(command) > _BASH_MAX_SCAN_CHARS
+    scan_str = command[:_BASH_MAX_SCAN_CHARS] if truncated else command
+    tokens: list[str] = []
+    uncertain = truncated and (_BASH_CD_OR_GIT_C_RE.search(command, _BASH_MAX_SCAN_CHARS) is not None)
+    for match in _BASH_TOKEN_RE.finditer(scan_str):
+        sep, comment, word, unclosed = match.groups()
+        if comment is not None:
+            continue
+        if unclosed is not None:
+            return tokens, True
+        if sep is not None:
+            tokens.append(sep)
+        elif word is not None:
+            tokens.append(word)
+    return tokens, uncertain
 
 
 def sanitize(value: str) -> str:
@@ -333,6 +637,7 @@ class FileInfo:
     compact_boundaries: int = 0
     identity_conflict: bool = False
     title_hits: int = 0
+    latest_title: str = ""
     records_in_range: int = 0
     aliases: list[dict[str, str]] = field(default_factory=list)
     record_session_ids_in_range: set[str] = field(default_factory=set)
@@ -434,7 +739,9 @@ def blocks(record: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def origin(record: dict[str, Any], is_agent: bool) -> tuple[str, str]:
-    if any(b.get("type") == "tool_result" for b in blocks(record)):
+    rec_blocks = blocks(record)
+    has_tool_result = any(b.get("type") == "tool_result" for b in rec_blocks)
+    if has_tool_result and not text_blocks(record).strip():
         return "tool_result", "explicit"
     if record.get("isCompactSummary"):
         return "compaction_summary", "explicit"
@@ -493,27 +800,24 @@ def tool_paths(
         command = arguments.get("command")
         if not isinstance(command, str):
             return paths, workdirs, True
-        if not re.search(r"\bcd\s|\bgit\s+-C\s", command):
+        if _BASH_CD_OR_GIT_C_RE.search(command) is None:
             return paths, workdirs, any(mark in command for mark in ("$", "`"))
-        try:
-            lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
-            lexer.whitespace_split = True
-            tokens = list(lexer)
-        except ValueError:
-            return paths, workdirs, True
+        tokens, tok_uncertain = _tokenize_bash_bounded(command)
+        if tok_uncertain:
+            uncertain = True
         current = cwd
         for index, token in enumerate(tokens[:-1]):
             if token == "cd" and (
                 index == 0 or tokens[index - 1] in {"&&", ";", "||", "\n"}
             ):
-                target = normalized(tokens[index + 1], current)
+                target = normalized(_unquote_shell_word(tokens[index + 1]), current)
                 if target:
                     workdirs.append(target)
                     current = target
                 else:
                     uncertain = True
             if token == "git" and tokens[index + 1] == "-C" and index + 2 < len(tokens):
-                target = normalized(tokens[index + 2], current)
+                target = normalized(_unquote_shell_word(tokens[index + 2]), current)
                 if target:
                     workdirs.append(target)
                 else:
@@ -559,16 +863,22 @@ class Collector:
             if not getattr(args, "_home_explicit", True)
             else None
         )
-        self.root = (
-            Path(args.claude_home or env_claude or self.home / ".claude")
-            .expanduser()
-            .resolve()
-        )
-        if is_blocked_store_path(self.root):
+        raw_root = Path(args.claude_home or env_claude or self.home / ".claude").expanduser()
+        raw_root_stop = self.home if raw_root.is_relative_to(self.home) else raw_root
+        if is_blocked_or_sentinel_path(raw_root, stop_at=raw_root_stop):
+            raise ValueError("blocked_store_path")
+        self.root = raw_root.resolve()
+        root_stop = self.home if self.root.is_relative_to(self.home) else self.root
+        if is_blocked_or_sentinel_path(self.root, stop_at=root_stop):
             raise ValueError("blocked_store_path")
         self.project = normalized(args.project_root or git_root(args.cwd) or args.cwd)
         if self.project is None:
             raise ValueError("invalid_project_root")
+        self.excluded_ids: tuple[str, ...] = tuple(
+            s.strip().lower()
+            for s in (getattr(args, "exclude_session_id", None) or [])
+            if isinstance(s, str) and s.strip()
+        )
         self.enabled = (
             set(args.sources.split(","))
             if args.sources
@@ -576,10 +886,17 @@ class Collector:
         )
         if not args.sources and args.mode == "evidence":
             self.enabled.add("git")
+        git_skip_reason = "source_filter"
+        if getattr(args, "no_git", False):
+            self.enabled.discard("git")
+            git_skip_reason = "no_git"
+        elif args.mode == "locate":
+            self.enabled.discard("git")
+            git_skip_reason = "locate_mode_skips_git"
         self.diag = {name: Diagnostic() for name in SOURCES}
         for name in SOURCES:
             if name not in self.enabled:
-                self.diag[name].skip("source_filter")
+                self.diag[name].skip(git_skip_reason if name == "git" else "source_filter")
         if args.scope == "session" and "notes" in self.enabled:
             self.diag["notes"].skip("session_scope_unbound")
         self.files: list[FileInfo] = []
@@ -615,6 +932,11 @@ class Collector:
         }
         self._cache_hit_paths: set[str] = set()
         self._last_scan_match_truncated = False
+        self._last_scan_bounds_incomplete = False
+        self._last_scan_skipped_min_ts: datetime | None = None
+        self._last_scan_skipped_max_ts: datetime | None = None
+        self._last_records_stat_sig: tuple[int, int, int] | None = None
+        self._last_records_had_io_error = False
         self.archive_root = resolve_archive_root(
             store_root=self.root,
             archive_dir=getattr(args, "archive_dir", None),
@@ -628,6 +950,36 @@ class Collector:
             disabled=bool(getattr(args, "no_cache", False)),
         )
 
+    def _stop_root_for(self, path: Path) -> Path:
+        if self.archive_root is not None:
+            try:
+                if path.is_relative_to(self.archive_root) or path.resolve(strict=False).is_relative_to(
+                    self.archive_root.resolve(strict=False)
+                ):
+                    return self.archive_root
+            except OSError:
+                pass
+        return self.root
+
+    def _note_skipped_line(self, raw: bytes) -> None:
+        self._last_scan_match_truncated = True
+        timestamps = _extract_raw_timestamps(raw)
+        if timestamps:
+            lo_ts = min(timestamps)
+            hi_ts = max(timestamps)
+            self._last_scan_skipped_min_ts = (
+                min(self._last_scan_skipped_min_ts, lo_ts)
+                if self._last_scan_skipped_min_ts
+                else lo_ts
+            )
+            self._last_scan_skipped_max_ts = (
+                max(self._last_scan_skipped_max_ts, hi_ts)
+                if self._last_scan_skipped_max_ts
+                else hi_ts
+            )
+        elif b'"timestamp"' in raw:
+            self._last_scan_bounds_incomplete = True
+
     def in_range(self, ts: datetime | None) -> bool:
         return ts is not None and self.start <= ts < self.end
 
@@ -640,6 +992,10 @@ class Collector:
         self, path: Path, source: str, *, transcript: bool = False
     ) -> Iterator[tuple[int, dict[str, Any]]]:
         diagnostic = self.diag[source]
+        self._last_records_stat_sig = None
+        self._last_records_had_io_error = False
+        if is_blocked_or_sentinel_path(path, stop_at=self._stop_root_for(path)):
+            return
         resolved = str(path.resolve())
         if resolved in diagnostic.paths:
             raise ValueError("duplicate_source_pass")
@@ -652,9 +1008,19 @@ class Collector:
         compressed = is_zst_path(path)
         try:
             initial = path.stat()
+            self._last_records_stat_sig = (
+                initial.st_mtime_ns,
+                initial.st_size,
+                initial.st_ino,
+            )
             with open_binary_maybe_zst(path) as handle:
                 if not compressed:
                     initial = os.fstat(handle.fileno())
+                    self._last_records_stat_sig = (
+                        initial.st_mtime_ns,
+                        initial.st_size,
+                        initial.st_ino,
+                    )
                 diagnostic.counts["files_read"] += 1
                 diagnostic.counts["scan_passes"] += 1
                 if transcript:
@@ -698,6 +1064,8 @@ class Collector:
                     if len(raw) > MAX_LINE_BYTES:
                         diagnostic.counts["oversized_records"] += 1
                         diagnostic.warn("oversized_record_skipped")
+                        self._last_scan_match_truncated = True
+                        self._last_scan_bounds_incomplete = True
                         while (remaining is None or remaining > 0) and not raw.endswith(b"\n"):
                             raw = handle.readline(
                                 MAX_LINE_BYTES
@@ -714,20 +1082,12 @@ class Collector:
                         continue
                     if not raw.strip():
                         continue
-                    skip_re = (
-                        _LOCATE_SKIP_RE
-                        if self.args.mode == "locate"
-                        else _FAST_SKIP_RE
-                    )
-                    if transcript and (
-                        skip_re.search(raw, 0, min(len(raw), 1024)) is not None
-                        or (
-                            len(raw) > 1024
-                            and skip_re.search(raw, len(raw) - 512) is not None
-                        )
+                    if transcript and _should_fast_skip_line(
+                        raw, locate_mode=(self.args.mode == "locate")
                     ):
                         diagnostic.counts["records_read"] += 1
                         diagnostic.counts["fast_skipped_records"] += 1
+                        self._note_skipped_line(raw)
                         continue
                     if (
                         transcript
@@ -744,7 +1104,7 @@ class Collector:
                         ) and b'"custom-title"' not in raw[:512] and b'"ai-title"' not in raw[:512]:
                             diagnostic.counts["records_read"] += 1
                             diagnostic.counts["fast_skipped_records"] += 1
-                            self._last_scan_match_truncated = True
+                            self._note_skipped_line(raw)
                             continue
                     try:
                         record = loads_json(raw)
@@ -755,6 +1115,8 @@ class Collector:
                             if (remaining == 0) and not raw.endswith(b"\n")
                             else "malformed_record"
                         )
+                        self._last_scan_match_truncated = True
+                        self._last_scan_bounds_incomplete = True
                         continue
                     if not isinstance(record, dict):
                         diagnostic.counts["non_object_records"] += 1
@@ -810,7 +1172,12 @@ class Collector:
                         "lines_seen": count,
                     }
                 )
+        except ArchiveCorruptError:
+            self._last_records_had_io_error = True
+            diagnostic.counts["io_errors"] += 1
+            diagnostic.warn("archive_corrupt")
         except OSError:
+            self._last_records_had_io_error = True
             diagnostic.counts["io_errors"] += 1
             diagnostic.warn("source_io_error")
             if not diagnostic.counts["files_read"]:
@@ -830,6 +1197,8 @@ class Collector:
 
     def metadata(self, path: Path) -> dict[str, Any]:
         diagnostic = self.diag["subagents"]
+        if is_blocked_or_sentinel_path(path, stop_at=self._stop_root_for(path)):
+            return {}
         resolved = str(path.resolve())
         if resolved in self.metadata_cache:
             return self.metadata_cache[resolved]
@@ -888,12 +1257,20 @@ class Collector:
 
     def _collect_workflow_journal(self, journal_path: Path, owner_sid: str) -> None:
         """Lightweight dedicated parser for `workflows/<wf_id>/journal.jsonl` (never fed into `scan()`)."""
+        if is_blocked_or_sentinel_path(journal_path, stop_at=self._stop_root_for(journal_path)):
+            return
         wf_id = journal_path.parent.name
         event_counts: Counter[str] = Counter()
         total_events = 0
         try:
             raw = read_bytes_maybe_zst(journal_path)
+        except ArchiveCorruptError:
+            self.diag["subagents"].counts["io_errors"] += 1
+            self.diag["subagents"].warn("archive_corrupt")
+            return
         except OSError:
+            self.diag["subagents"].counts["io_errors"] += 1
+            self.diag["subagents"].warn("source_io_error")
             return
         if is_null_byte_corrupted(raw):
             self.diag["subagents"].counts["null_byte_corrupted_files"] += 1
@@ -931,14 +1308,30 @@ class Collector:
         live_dirs: list[Path] = []
         arch_dirs: list[Path] = []
         live_ok = False
-        try:
-            live_dirs = sorted(p for p in live_projects.iterdir() if p.is_dir())
-            live_ok = True
-        except OSError:
-            pass
-        if archive_projects is not None and archive_projects.is_dir():
+        if not is_blocked_or_sentinel_path(live_projects, stop_at=self.root):
             try:
-                arch_dirs = sorted(p for p in archive_projects.iterdir() if p.is_dir())
+                live_dirs = [
+                    p
+                    for p in sorted(live_projects.iterdir())
+                    if p.is_dir() and not is_blocked_or_sentinel_path(p, stop_at=self.root)
+                ]
+                live_ok = True
+            except OSError:
+                pass
+        else:
+            live_ok = True
+        if (
+            archive_projects is not None
+            and archive_projects.is_dir()
+            and not is_blocked_or_sentinel_path(archive_projects, stop_at=self.archive_root)
+        ):
+            try:
+                arch_dirs = [
+                    p
+                    for p in sorted(archive_projects.iterdir())
+                    if p.is_dir()
+                    and not is_blocked_or_sentinel_path(p, stop_at=self.archive_root)
+                ]
             except OSError:
                 arch_dirs = []
         if not live_ok and not arch_dirs:
@@ -946,35 +1339,58 @@ class Collector:
             self.diag["sessions"].status = "unavailable"
             return
 
-        # Prefer live over archive (and .jsonl over .jsonl.zst) whenever both exist.
+        # Prefer live over archive (and .jsonl over .jsonl.zst) whenever both exist in the SAME project dir.
         mains_by_key: dict[tuple[str, str], Path] = {}
         for d in live_dirs:
             for p in sorted(d.glob("*.jsonl")):
-                if UUID_RE.fullmatch(p.stem):
+                if UUID_RE.fullmatch(p.stem) and not is_blocked_or_sentinel_path(
+                    p, stop_at=self.root
+                ):
                     mains_by_key[(d.name, p.stem.lower())] = p
             for p in sorted(d.glob("*.jsonl.zst")):
                 sid = strip_jsonl_suffix(p.name)
-                if UUID_RE.fullmatch(sid):
+                if UUID_RE.fullmatch(sid) and not is_blocked_or_sentinel_path(
+                    p, stop_at=self.root
+                ):
                     mains_by_key.setdefault((d.name, sid.lower()), p)
         for d in arch_dirs:
             for p in sorted(d.glob("*.jsonl.zst")):
                 sid = strip_jsonl_suffix(p.name)
-                if UUID_RE.fullmatch(sid):
+                if UUID_RE.fullmatch(sid) and not is_blocked_or_sentinel_path(
+                    p, stop_at=self.archive_root
+                ):
                     mains_by_key.setdefault((d.name, sid.lower()), p)
             for p in sorted(d.glob("*.jsonl")):
-                if UUID_RE.fullmatch(p.stem):
+                if UUID_RE.fullmatch(p.stem) and not is_blocked_or_sentinel_path(
+                    p, stop_at=self.archive_root
+                ):
                     mains_by_key.setdefault((d.name, p.stem.lower()), p)
         mains = sorted(mains_by_key.values(), key=lambda x: str(x))
 
-        agent_directories: list[Path] = []
-        seen_agent_keys: set[tuple[str, str]] = set()
-        for d in live_dirs + arch_dirs:
-            for p in sorted(d.iterdir()):
-                if p.is_dir() and UUID_RE.fullmatch(p.name):
-                    akey = (d.name, p.name.lower())
-                    if akey not in seen_agent_keys:
-                        seen_agent_keys.add(akey)
-                        agent_directories.append(p)
+        # Keep ALL live and archived subagent directories (live first) so an empty/partial live
+        # directory NEVER shadows archived subagents! Dedup happens per individual agent file below.
+        agent_directories: list[tuple[Path, Path | None, str]] = []
+        for dirs, stop_root in ((live_dirs, self.root), (arch_dirs, self.archive_root)):
+            for d in dirs:
+                try:
+                    children = sorted(d.iterdir())
+                except OSError:
+                    continue
+                for p in children:
+                    if (
+                        p.is_dir()
+                        and UUID_RE.fullmatch(p.name)
+                        and not is_blocked_or_sentinel_path(p, stop_at=stop_root)
+                    ):
+                        agent_directories.append((p, stop_root, d.name))
+
+        # Track project dirs per session ID so duplicate session IDs across multiple project dirs
+        # are never silently masked.
+        proj_dirs_by_sid: dict[str, set[str]] = {}
+        for proj_slug, sid_key in mains_by_key:
+            proj_dirs_by_sid.setdefault(sid_key, set()).add(proj_slug)
+        for p, _, proj_slug in agent_directories:
+            proj_dirs_by_sid.setdefault(p.name.lower(), set()).add(proj_slug)
 
         requested = self.args.session_id
         if requested:
@@ -985,7 +1401,9 @@ class Collector:
             }
             if "subagents" in self.enabled:
                 candidates.update(
-                    p.name.lower() for p in agent_directories if p.name.lower().startswith(requested)
+                    p.name.lower()
+                    for p, _, _ in agent_directories
+                    if p.name.lower().startswith(requested)
                 )
             candidates.update(
                 row["session_id"]
@@ -997,6 +1415,10 @@ class Collector:
                     "session_id_ambiguous" if candidates else "session_id_not_found"
                 )
             self.selected_id = candidates.pop()
+            if _is_excluded_session(self.selected_id, self.excluded_ids):
+                raise ValueError("session_id_excluded")
+            if len(proj_dirs_by_sid.get(self.selected_id, set())) > 1:
+                raise ValueError("session_id_ambiguous")
             if self.args.scope != "local":
                 mains = [p for p in mains if strip_jsonl_suffix(p.name).lower() == self.selected_id]
             self.scan_mode = (
@@ -1004,6 +1426,15 @@ class Collector:
                 if self.args.scope == "local"
                 else "validated_session_filename"
             )
+        else:
+            if self.excluded_ids:
+                mains = [
+                    p
+                    for p in mains
+                    if not _is_excluded_session(
+                        strip_jsonl_suffix(p.name).lower(), self.excluded_ids
+                    )
+                ]
 
         enable_pf = (
             not self.selected_id
@@ -1033,10 +1464,23 @@ class Collector:
         if "sessions" in self.enabled:
             for p in mains:
                 sid_clean = strip_jsonl_suffix(p.name).lower()
+                if _is_excluded_session(sid_clean, self.excluded_ids):
+                    continue
+                if not self.selected_id and len(proj_dirs_by_sid.get(sid_clean, set())) > 1:
+                    in_window_cand = True
+                    if enable_pf and sid_clean not in history_sids:
+                        try:
+                            in_window_cand = p.stat().st_mtime >= lower_bound
+                        except OSError:
+                            in_window_cand = True
+                    if in_window_cand:
+                        self.diag["sessions"].warn("duplicate_session_id_across_projects")
                 self._all_main_sids.add(sid_clean)
                 all_candidates.append(FileInfo(p.resolve(), sid_clean))
             for directory in live_dirs:
                 for path in sorted(directory.glob("*.jsonl*")):
+                    if is_blocked_or_sentinel_path(path, stop_at=self.root):
+                        continue
                     if is_jsonl_or_zst_path(path) and UUID_RE.fullmatch(strip_jsonl_suffix(path.name)):
                         continue
                     if (
@@ -1054,16 +1498,23 @@ class Collector:
                     self.diag["sessions"].warn("unselected_transcript_candidate")
 
         journal_candidates: list[tuple[Path, str]] = []
-        meta_only_candidates: list[tuple[Path, str, Path]] = []
+        meta_only_raw: list[tuple[Path, str, Path, str, str]] = []
         if "subagents" in self.enabled:
             # Inventory ALL subagent AND nested workflow agent aliases BEFORE pruning.
+            # Deduplicate live-over-archive per `(proj_slug, session_uuid, rel_stem)` so an
+            # empty or partial live directory never hides archived subagents!
             agent_sources: dict[str, FileInfo] = {}
-            for directory in agent_directories:
+            seen_agent_rel_keys: set[tuple[str, str, str]] = set()
+            seen_journal_rel_keys: set[tuple[str, str, str]] = set()
+            seen_meta_rel_keys: set[tuple[str, str, str]] = set()
+            for directory, stop_root, proj_slug in agent_directories:
                 session_uuid = directory.name.lower()
+                if _is_excluded_session(session_uuid, self.excluded_ids):
+                    continue
                 search_roots = [
                     sub
                     for sub in (directory / "subagents", directory / "workflows")
-                    if sub.is_dir()
+                    if sub.is_dir() and not is_blocked_or_sentinel_path(sub, stop_at=stop_root)
                 ]
                 seen_paths_in_dir: set[Path] = set()
                 seen_meta_in_dir: set[Path] = set()
@@ -1071,15 +1522,25 @@ class Collector:
                     agent_files = sorted(
                         p
                         for p in root_dir.rglob("*")
-                        if p.is_file() and is_jsonl_or_zst_path(p)
+                        if p.is_file()
+                        and is_jsonl_or_zst_path(p)
+                        and not is_blocked_or_sentinel_path(p, stop_at=stop_root)
                     )
                     for path in agent_files:
                         if path in seen_paths_in_dir:
                             continue
                         seen_paths_in_dir.add(path)
+                        rel_dir = path.parent.relative_to(directory).as_posix()
+                        rel_stem = f"{rel_dir}/{strip_jsonl_suffix(path.name)}"
+                        rel_key = (proj_slug, session_uuid, rel_stem)
                         if path.name in {"journal.jsonl", "journal.jsonl.zst"}:
-                            journal_candidates.append((path, session_uuid))
+                            if rel_key not in seen_journal_rel_keys:
+                                seen_journal_rel_keys.add(rel_key)
+                                journal_candidates.append((path, session_uuid))
                             continue
+                        if rel_key in seen_agent_rel_keys:
+                            continue
+                        seen_agent_rel_keys.add(rel_key)
                         canonical = path.resolve()
                         key = str(canonical)
                         agent_id = _workflow_agent_id(path, directory)
@@ -1095,14 +1556,30 @@ class Collector:
                             info.identity_conflict = True
                             self.diag["subagents"].warn("agent_alias_identity_conflict")
                     for mpath in sorted(root_dir.rglob("*.meta.json")):
-                        if mpath in seen_meta_in_dir:
+                        if mpath in seen_meta_in_dir or is_blocked_or_sentinel_path(
+                            mpath, stop_at=stop_root
+                        ):
                             continue
                         seen_meta_in_dir.add(mpath)
+                        rel_dir = mpath.parent.relative_to(directory).as_posix()
                         base_name = mpath.name.removesuffix(".meta.json")
+                        rel_stem = f"{rel_dir}/{base_name}"
+                        rel_key = (proj_slug, session_uuid, rel_stem)
+                        if rel_key in seen_meta_rel_keys:
+                            continue
+                        seen_meta_rel_keys.add(rel_key)
                         sibling_jsonl = mpath.with_name(base_name + ".jsonl")
                         sibling_jsonl_zst = mpath.with_name(base_name + ".jsonl.zst")
                         if not sibling_jsonl.is_file() and not sibling_jsonl_zst.is_file():
-                            meta_only_candidates.append((mpath, session_uuid, directory))
+                            meta_only_raw.append(
+                                (mpath, session_uuid, directory, proj_slug, rel_stem)
+                            )
+
+            meta_only_candidates: list[tuple[Path, str, Path]] = [
+                (mpath, session_uuid, directory)
+                for mpath, session_uuid, directory, proj_slug, rel_stem in meta_only_raw
+                if (proj_slug, session_uuid, rel_stem) not in seen_agent_rel_keys
+            ]
 
             for info in agent_sources.values():
                 if (
@@ -1111,12 +1588,16 @@ class Collector:
                     and self.selected_id not in info.session_ids
                 ):
                     continue
+                if all(_is_excluded_session(s, self.excluded_ids) for s in info.session_ids):
+                    continue
                 # Resolve canonical owning session UUID via ancestor walk (works for both
                 # `subagents/*.jsonl` and nested `subagents/workflows/<wf_id>/agent-*.jsonl`).
                 owner = _find_uuid_ancestor(info.path)
                 if owner and owner in info.session_ids:
                     info.session_id = owner
                 all_candidates.append(info)
+        else:
+            meta_only_candidates = []
 
         self.prefilter_stats["candidates_total"] = len(all_candidates)
         pf_candidates: list[FileInfo] = []
@@ -1128,7 +1609,10 @@ class Collector:
                     self._pruned_file_pool.setdefault(sid, []).append(info)
 
         cached_map = (
-            self.cache.get_many([info.path for info in pf_candidates])
+            self.cache.get_many(
+                [info.path for info in pf_candidates],
+                include_search_text=(self.args.mode == "locate" and bool(self.matches)),
+            )
             if self.cache.active
             else {}
         )
@@ -1284,6 +1768,8 @@ class Collector:
                 self.diag["history"].counts["schema_errors"] += 1
                 self.diag["history"].warn("invalid_history_identity")
                 continue
+            if _is_excluded_session(sid, self.excluded_ids):
+                continue
             value = record.get("display", "")
             text, suppressed = preview(
                 value if isinstance(value, str) else "", self.args.prompt_preview_chars
@@ -1385,6 +1871,9 @@ class Collector:
         cache_search_parts: list[str] = []
         cache_titles: list[str] = []
         self._last_scan_match_truncated = False
+        self._last_scan_bounds_incomplete = False
+        self._last_scan_skipped_min_ts = None
+        self._last_scan_skipped_max_ts = None
         for line, record in self.records(info.path, source, transcript=True):
             typ = record.get("type", "<missing>")
             if not isinstance(typ, str):
@@ -1431,7 +1920,7 @@ class Collector:
             if ts:
                 info.first = min(info.first, ts) if info.first else ts
                 info.last = max(info.last, ts) if info.last else ts
-            if self.in_range(ts):
+            if self.in_range(ts) and typ not in METADATA_ONLY_TYPES:
                 info.records_in_range += 1
                 info.record_session_ids_in_range.add(event_sid)
             ref = self.ref(info, line, record)
@@ -1454,10 +1943,17 @@ class Collector:
             if typ in {"ai-title", "custom-title"}:
                 value = record.get("aiTitle") or record.get("customTitle")
                 if isinstance(value, str):
-                    if want_cache_put and value.strip():
-                        cache_titles.append(value.strip())
-                        cache_search_parts.append(value.strip())
-                    if self.matches_text(value):
+                    raw_t = value.strip()
+                    clean_title = sanitize_title(raw_t) if raw_t else ""
+                    title_suppressed = bool(raw_t and should_suppress_record(raw_t)[0])
+                    if title_suppressed:
+                        self._last_scan_match_truncated = True
+                    elif clean_title:
+                        info.latest_title = clean_title[:100]
+                    if want_cache_put and clean_title:
+                        cache_titles.append(clean_title)
+                        cache_search_parts.append(clean_title)
+                    if clean_title and self.matches_text(clean_title):
                         info.title_hits += 1
             if typ in {"user", "assistant"}:
                 message = record.get("message")
@@ -1500,26 +1996,9 @@ class Collector:
                 if current:
                     current.unbound_parent = True
             if typ == "user":
-                label, confidence = origin(record, bool(info.agent_id))
-                if label in {"human", "agent_prompt", "scheduled", "peer", "unknown"}:
-                    if want_cache_put:
-                        utxt = text_blocks(record)
-                        if utxt:
-                            cache_search_parts.append(utxt)
-                    current = self.new_turn(
-                        info, line, record, label, confidence, ts, cwd, event_sid
-                    )
-                    pending_taint = False
-                    current.unbound_parent = bool(
-                        parent and (parent not in parents or bound is None)
-                    )
-                    kind = "human_prompt" if label == "human" else label
-                    self.observe(current, kind, ts, ref, cwd)
-                elif label == "compaction_summary":
-                    if current and len(current.context_refs) < MAX_REFS:
-                        current.context_refs.append(ref)
-                elif label == "tool_result":
-                    for block in blocks(record):
+                rec_blocks = blocks(record)
+                if any(b.get("type") == "tool_result" for b in rec_blocks):
+                    for block in rec_blocks:
                         if block.get("type") != "tool_result":
                             continue
                         tool_id = block.get("tool_use_id")
@@ -1629,6 +2108,26 @@ class Collector:
                                 )
                         else:
                             self.unresolved["tool_result_without_call"] += 1
+                label, confidence = origin(record, bool(info.agent_id))
+                if label in {"human", "agent_prompt", "scheduled", "peer", "unknown"}:
+                    if want_cache_put:
+                        utxt = text_blocks(record)
+                        if utxt:
+                            cache_search_parts.append(utxt)
+                    current = self.new_turn(
+                        info, line, record, label, confidence, ts, cwd, event_sid
+                    )
+                    if current.preview_suppressed:
+                        self._last_scan_match_truncated = True
+                    pending_taint = False
+                    current.unbound_parent = bool(
+                        parent and (parent not in parents or bound is None)
+                    )
+                    kind = "human_prompt" if label == "human" else label
+                    self.observe(current, kind, ts, ref, cwd)
+                elif label == "compaction_summary":
+                    if current and len(current.context_refs) < MAX_REFS:
+                        current.context_refs.append(ref)
             elif typ == "assistant":
                 if current is None:
                     current = self.new_turn(
@@ -1704,6 +2203,8 @@ class Collector:
                             value, suppressed = preview(
                                 block["text"], self.args.prompt_preview_chars
                             )
+                            if suppressed:
+                                self._last_scan_match_truncated = True
                             current.result_preview, current.text_suppressed = (
                                 value,
                                 suppressed,
@@ -1733,19 +2234,44 @@ class Collector:
             diagnostic.warn("session_identity_conflict")
         if not info.declared_ids:
             diagnostic.warn("session_identity_filename_only", partial=False)
-        if want_cache_put:
+        if (
+            want_cache_put
+            and self._last_records_stat_sig is not None
+            and not self._last_records_had_io_error
+        ):
             if info.cwds:
                 cache_search_parts.extend(sorted(info.cwds))
+            if self._last_scan_bounds_incomplete:
+                cache_min_str = ""
+                cache_max_str = ""
+            else:
+                c_min = info.first
+                if self._last_scan_skipped_min_ts is not None:
+                    c_min = (
+                        min(c_min, self._last_scan_skipped_min_ts)
+                        if c_min
+                        else self._last_scan_skipped_min_ts
+                    )
+                c_max = info.last
+                if self._last_scan_skipped_max_ts is not None:
+                    c_max = (
+                        max(c_max, self._last_scan_skipped_max_ts)
+                        if c_max
+                        else self._last_scan_skipped_max_ts
+                    )
+                cache_min_str = utc(c_min) if c_min else ""
+                cache_max_str = utc(c_max) if c_max else ""
             self.cache.put(
                 info.path,
                 session_id=info.session_id,
-                min_ts_utc=utc(info.first) if info.first else "",
-                max_ts_utc=utc(info.last) if info.last else "",
+                min_ts_utc=cache_min_str,
+                max_ts_utc=cache_max_str,
                 cwd=next(iter(sorted(info.cwds)), ""),
-                title=cache_titles[-1] if cache_titles else "",
+                title=sanitize_title(cache_titles[-1]) if cache_titles else "",
                 meta={"agent_id": info.agent_id, "cwds": sorted(info.cwds)[:16]},
                 search_parts=cache_search_parts,
                 search_truncated=self._last_scan_match_truncated,
+                stat_sig=self._last_records_stat_sig,
             )
 
     def selected_turns(self) -> list[dict[str, Any]]:
@@ -1758,6 +2284,8 @@ class Collector:
         output = []
         for turn in self.turns:
             if (turn.session_id, turn.agent_id) in conflicting:
+                continue
+            if _is_excluded_session(turn.session_id, self.excluded_ids):
                 continue
             if (
                 self.selected_id
@@ -1939,6 +2467,8 @@ class Collector:
         missing = set()
         for index, item in enumerate(self.history):
             sid = item["session_id"]
+            if _is_excluded_session(sid, self.excluded_ids):
+                continue
             override = self.args.scope == "session" or (
                 self.args.scope == "local" and sid == self.selected_id
             )
@@ -2030,7 +2560,11 @@ class Collector:
             if self.args.scope in {"local", "project"}:
                 locations.add(self.project)
             repos.update(Path(root) for value in locations if (root := git_root(value)))
-        sorted_repos = sorted(repos)
+        sorted_repos = [
+            repo
+            for repo in sorted(repos)
+            if not is_blocked_or_sentinel_path(repo, stop_at=repo)
+        ]
 
         def _query_repo(repo: Path) -> tuple[Path, str | None, str]:
             command = [
@@ -2118,12 +2652,14 @@ class Collector:
             return []
         diagnostic = self.diag["notes"]
         root = Path(self.args.notes_root or self.home / "Obsidian").expanduser()
-        if not root.is_dir():
+        if not root.is_dir() or is_blocked_or_sentinel_path(root, stop_at=root):
             diagnostic.warn("notes_root_unavailable")
             diagnostic.status = "unavailable"
             return []
         output = []
         for path in sorted(root.rglob("*.md")):
+            if is_blocked_or_sentinel_path(path, stop_at=root):
+                continue
             diagnostic.counts["files_considered"] += 1
             try:
                 ts = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
@@ -2188,9 +2724,119 @@ class Collector:
             ],
         }
 
+    def _session_locate_meta(
+        self,
+        sid: str,
+        session_turns: list[dict[str, Any]],
+        session_history: list[dict[str, Any]],
+        session_files: list[FileInfo],
+    ) -> tuple[str | None, str | None, str, str]:
+        ts_values: list[str] = []
+        for t in session_turns:
+            if t.get("start_utc"):
+                ts_values.append(str(t["start_utc"]))
+            if t.get("end_utc"):
+                ts_values.append(str(t["end_utc"]))
+        for h in session_history:
+            if h.get("timestamp"):
+                ts_values.append(str(h["timestamp"]))
+        if not ts_values:
+            for f in session_files:
+                if f.first and self.in_range(f.first):
+                    ts_values.append(utc(f.first))
+                if f.last and self.in_range(f.last):
+                    ts_values.append(utc(f.last))
+        first_ts = min(ts_values, default=None)
+        last_ts = max(ts_values, default=None)
+
+        title = ""
+        for f in sorted(session_files, key=lambda item: (bool(item.agent_id), str(item.path))):
+            if f.latest_title:
+                title = f.latest_title[:100]
+                break
+
+        project_bound_only = self.args.scope in {"project", "local"} and not (
+            self.args.scope == "local" and sid == self.selected_id
+        )
+        cwd = ""
+        for t in session_turns:
+            cand_cwd = (t.get("prompt") or {}).get("cwd") or ""
+            if cand_cwd and (not project_bound_only or under(cand_cwd, self.project)):
+                cwd = sanitize_display_path(cand_cwd)[:120]
+                break
+        if not cwd:
+            for f in sorted(session_files, key=lambda item: (bool(item.agent_id), str(item.path))):
+                for cand_cwd in sorted(f.cwds):
+                    if not project_bound_only or under(cand_cwd, self.project):
+                        cwd = sanitize_display_path(cand_cwd)[:120]
+                        break
+                if cwd:
+                    break
+        if not cwd and not project_bound_only:
+            for h in session_history:
+                if h.get("project"):
+                    cwd = str(h["project"])[:120]
+                    break
+        return first_ts, last_ts, title, cwd
+
     def locator(
-        self, turns: list[dict[str, Any]], history: list[dict[str, Any]]
+        self,
+        turns: list[dict[str, Any]],
+        history: list[dict[str, Any]],
+        *,
+        selected_ids: set[str] | None = None,
+        missing: set[str] | None = None,
     ) -> dict[str, Any]:
+        turns_by_sid: dict[str, list[dict[str, Any]]] = {}
+        for turn in turns:
+            turns_by_sid.setdefault(turn["session_id"], []).append(turn)
+        history_by_sid: dict[str, list[dict[str, Any]]] = {}
+        for row in history:
+            history_by_sid.setdefault(row["session_id"], []).append(row)
+        files_by_sid: dict[str, list[FileInfo]] = {}
+        for info in self.files:
+            if info.identity_conflict:
+                continue
+            for sid in info.session_ids:
+                files_by_sid.setdefault(sid, []).append(info)
+
+        if not self.matches:
+            missing_set = missing or set()
+            all_sids = (
+                selected_ids
+                if selected_ids is not None
+                else (set(turns_by_sid) | set(history_by_sid))
+            )
+            listed: list[dict[str, Any]] = []
+            for sid in sorted(all_sids):
+                s_turns = turns_by_sid.get(sid, [])
+                s_hist = history_by_sid.get(sid, [])
+                s_files = files_by_sid.get(sid, [])
+                first_ts, last_ts, title, cwd = self._session_locate_meta(
+                    sid, s_turns, s_hist, s_files
+                )
+                listed.append(
+                    {
+                        "session_id": sid,
+                        "hit_count": 0,
+                        "history_only": sid in missing_set,
+                        "turn_count": len(s_turns),
+                        "subagent_transcripts": sum(bool(f.agent_id) for f in s_files),
+                        "first_ts_utc": first_ts,
+                        "last_ts_utc": last_ts,
+                        "title": title,
+                        "cwd": cwd,
+                    }
+                )
+            # Deterministic newest-first: descending last_ts_utc, tie-break by session_id ascending.
+            listed.sort(key=lambda row: row["session_id"])
+            listed.sort(key=lambda row: row.get("last_ts_utc") or "", reverse=True)
+            return {
+                "query": {"term_count": 0, "terms_included": False},
+                "candidate_count": len(listed),
+                "candidates": listed,
+            }
+
         candidates: dict[str, dict[str, Any]] = {}
         for turn in turns:
             if not self.hit_turns[turn["id"]]:
@@ -2229,9 +2875,9 @@ class Collector:
             )
             candidate["hit_count"] += 1
             candidate.setdefault("history_references", []).append(row["reference"])
-        selected_ids = {t["session_id"] for t in turns}
+        turn_sids = set(turns_by_sid)
         for info in self.files:
-            if info.title_hits and info.session_id in selected_ids:
+            if info.title_hits and info.session_id in turn_sids:
                 candidate = candidates.setdefault(
                     info.session_id,
                     {
@@ -2242,6 +2888,16 @@ class Collector:
                     },
                 )
                 candidate["hit_count"] += info.title_hits
+        for sid, cand in candidates.items():
+            _, last_ts, title, cwd = self._session_locate_meta(
+                sid,
+                turns_by_sid.get(sid, []),
+                history_by_sid.get(sid, []),
+                files_by_sid.get(sid, []),
+            )
+            cand["last_ts_utc"] = last_ts
+            cand["title"] = title
+            cand["cwd"] = cwd
         ranked = sorted(
             candidates.values(), key=lambda row: (-row["hit_count"], row["session_id"])
         )
@@ -2334,10 +2990,16 @@ class Collector:
                 for f in self.files
                 if f.records_in_range and not f.identity_conflict
                 for sid in f.record_session_ids_in_range
-                if not self.selected_id
-                or self.args.scope == "global"
-                or sid == self.selected_id
+                if not _is_excluded_session(sid, self.excluded_ids)
+                and (
+                    not self.selected_id
+                    or self.args.scope == "global"
+                    or sid == self.selected_id
+                )
             )
+        selected_ids = {
+            sid for sid in selected_ids if not _is_excluded_session(sid, self.excluded_ids)
+        }
         main_ids = {
             f.session_id
             for f in self.files
@@ -2372,7 +3034,11 @@ class Collector:
         activity = self.activity(turns)
         git = self.collect_git(turns)
         notes = self.collect_notes()
-        locator = self.locator(turns, history) if self.args.mode == "locate" else None
+        locator = (
+            self.locator(turns, history, selected_ids=selected_ids, missing=missing)
+            if self.args.mode == "locate"
+            else None
+        )
         metrics = Counter()
         for turn in turns:
             metrics.update(turn["metrics"])
@@ -2467,6 +3133,7 @@ class Collector:
             "name": self.args.scope,
             "project_root": sanitize_display_path(self.project),
             "session_id": self.selected_id or None,
+            "excluded_session_ids": list(self.excluded_ids),
             "current_claude_session_inferred": False,
             "local_without_session_is_project_only": self.args.scope == "local"
             and not self.selected_id,
@@ -2489,8 +3156,12 @@ class Collector:
         next_commands: list[str] = []
         if top_ids:
             next_commands.append(
-                f'uv run --no-project --with tzdata -- python "{script_path}" '
-                f"--mode read --session-id {top_ids[0]}"
+                _build_read_next_command(
+                    script_path,
+                    self.args,
+                    session_id=top_ids[0],
+                    include_match=False,
+                )
             )
         harness_ext = {
             "workflow_journals": self.workflow_journals,
@@ -2503,10 +3174,24 @@ class Collector:
 
         cache_stats = self.cache.stats()
         if self.args.mode == "locate":
-            # Slim locate payload (<30 KB): ranked candidates + summary + diagnostics ONLY,
+            # Slim locate payload (<15 KB matchless, <30 KB matched): ranked candidates + summary + diagnostics ONLY,
             # eliminating the 60 MB full-turns + source_manifest bloat!
             slim_candidates = []
             for cand in (locator or {}).get("candidates", [])[:25]:
+                if not self.matches:
+                    entry: dict[str, Any] = {
+                        "session_id": cand["session_id"],
+                        "storage": "archived_zst" if cand["session_id"] in archived_sids else "live",
+                        "hit_count": 0,
+                        "history_only": cand["history_only"],
+                        "last_ts_utc": cand.get("last_ts_utc"),
+                    }
+                    if cand.get("title"):
+                        entry["title"] = cand["title"][:80]
+                    elif cand.get("cwd"):
+                        entry["cwd"] = cand["cwd"][:80]
+                    slim_candidates.append(entry)
+                    continue
                 slim_turns = [
                     {
                         "id": t["id"],
@@ -2517,16 +3202,21 @@ class Collector:
                     }
                     for t in cand.get("turns", [])[:5]
                 ]
-                slim_candidates.append(
-                    {
-                        "session_id": cand["session_id"],
-                        "storage": "archived_zst" if cand["session_id"] in archived_sids else "live",
-                        "hit_count": cand["hit_count"],
-                        "history_only": cand["history_only"],
-                        "turn_hits": len(cand.get("turns", [])),
-                        "turns": slim_turns,
-                    }
-                )
+                entry = {
+                    "session_id": cand["session_id"],
+                    "storage": "archived_zst" if cand["session_id"] in archived_sids else "live",
+                    "hit_count": cand["hit_count"],
+                    "history_only": cand["history_only"],
+                    "turn_hits": len(cand.get("turns", [])),
+                    "turns": slim_turns,
+                }
+                if cand.get("last_ts_utc"):
+                    entry["last_ts_utc"] = cand["last_ts_utc"]
+                if cand.get("title"):
+                    entry["title"] = cand["title"]
+                if cand.get("cwd"):
+                    entry["cwd"] = cand["cwd"]
+                slim_candidates.append(entry)
             return {
                 "schema_version": SCHEMA_VERSION,
                 "source_agent": "claude-code",
@@ -2627,12 +3317,153 @@ class Collector:
         }
 
 
+def _build_read_next_command(
+    script_path: Path,
+    args: argparse.Namespace,
+    *,
+    session_id: str | None = None,
+    offset: int | None = None,
+    limit: int | None = None,
+    include_match: bool = True,
+    evidence_path: str | None = None,
+) -> str:
+    parts = [
+        f'uv run --no-project --with tzdata -- python "{script_path}"',
+        "--mode read",
+    ]
+    if evidence_path:
+        parts.append(f"--evidence {shlex.quote(str(evidence_path))}")
+    if session_id:
+        parts.append(f"--session-id {session_id}")
+    if evidence_path:
+        for tid in getattr(args, "turn_id", None) or []:
+            parts.append(f"--turn-id {shlex.quote(str(tid))}")
+    if offset is not None:
+        parts.append(f"--offset {offset}")
+    if limit is not None:
+        parts.append(f"--limit {limit}")
+    if getattr(args, "agent_id", None):
+        parts.append(f"--agent-id {shlex.quote(str(args.agent_id))}")
+    if not getattr(args, "include_tool_outline", True):
+        parts.append("--text-only")
+    kinds_raw = getattr(args, "kinds", None) or []
+    if kinds_raw:
+        seen_kinds: list[str] = []
+        for item in kinds_raw:
+            for part in str(item).split(","):
+                tok = normalize_record_kind(part)
+                if tok and tok not in seen_kinds:
+                    seen_kinds.append(tok)
+        if seen_kinds:
+            parts.append(f"--kinds {','.join(seen_kinds)}")
+    if include_match:
+        for term in getattr(args, "match", None) or []:
+            if isinstance(term, str) and term.strip():
+                parts.append(f"--match {shlex.quote(term)}")
+        if getattr(args, "regex", False):
+            parts.append("--regex")
+    if getattr(args, "format", None) == "text":
+        parts.append("--format text")
+    if getattr(args, "scope", None) == "project" and not evidence_path:
+        parts.append("--scope project")
+        if getattr(args, "project_root", None):
+            parts.append(f"--project-root {shlex.quote(str(args.project_root))}")
+    if getattr(args, "claude_home", None):
+        parts.append(f"--claude-home {shlex.quote(str(args.claude_home))}")
+    if getattr(args, "_home_explicit", False) and getattr(args, "home", None):
+        parts.append(f"--home {shlex.quote(str(args.home))}")
+    if getattr(args, "archive_dir", None):
+        parts.append(f"--archive-dir {shlex.quote(str(args.archive_dir))}")
+    if getattr(args, "no_archive", False):
+        parts.append("--no-archive")
+    if evidence_path and getattr(args, "verify_full_prefix", False):
+        parts.append("--verify-full-prefix")
+    return " ".join(parts)
+
+
+def _excerpt_around_match(
+    clean: str,
+    match_terms: list[str],
+    *,
+    max_chars: int = 4000,
+    use_regex: bool = False,
+) -> tuple[str, bool, int | None]:
+    """Return `(excerpt, truncated, excerpt_offset)` ensuring a matched term is visible."""
+    if len(clean) <= max_chars:
+        return clean, False, None
+    hit_pos = -1
+    hit_len = 0
+    compiled_patterns: list[re.Pattern[str]] = []
+    if use_regex:
+        compiled_patterns = [re.compile(term, re.IGNORECASE) for term in match_terms]
+        for pat in compiled_patterns:
+            m = pat.search(clean)
+            if m is not None and (hit_pos == -1 or m.start() < hit_pos):
+                hit_pos = m.start()
+                hit_len = max(1, m.end() - m.start())
+    else:
+        folded = clean.casefold()
+        for term in match_terms:
+            needle = term.casefold()
+            pos = folded.find(needle)
+            if pos != -1 and (hit_pos == -1 or pos < hit_pos):
+                hit_pos = pos
+                hit_len = len(needle)
+    if hit_pos == -1 or hit_pos + hit_len <= max_chars:
+        return clean[:max_chars], True, 0
+    prefix_context = max(0, (max_chars - hit_len) // 2)
+    start = max(0, hit_pos - prefix_context)
+    end = min(len(clean), start + max_chars)
+    start = max(0, end - max_chars)
+    excerpt = clean[start:end]
+    matched_in_excerpt = (
+        any(p.search(excerpt) is not None for p in compiled_patterns)
+        if use_regex
+        else any(t.casefold() in excerpt.casefold() for t in match_terms)
+    )
+    if not matched_in_excerpt:
+        step = max(1, max_chars // 2)
+        for idx in range(0, len(clean), step):
+            chunk = clean[idx : min(len(clean), idx + max_chars)]
+            chunk_hit = (
+                any(p.search(chunk) is not None for p in compiled_patterns)
+                if use_regex
+                else any(t.casefold() in chunk.casefold() for t in match_terms)
+            )
+            if chunk_hit:
+                return chunk, True, idx
+        return clean[:max_chars], True, 0
+    return excerpt, True, start
+
+
 def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
     """Unified `--mode read` supporting BOTH `--evidence <file>` and direct `--session-id <uuid>`."""
+    if args.offset < 0 or args.limit <= 0:
+        raise ValueError("invalid_pagination")
+    tail_n = getattr(args, "tail", None)
+    if tail_n is not None and tail_n <= 0:
+        raise ValueError("invalid_tail")
+    kinds_filter = parse_kinds_filter(getattr(args, "kinds", None))
+    use_regex = bool(getattr(args, "regex", False))
+    raw_match_terms = [
+        t.strip() for t in (getattr(args, "match", None) or []) if isinstance(t, str) and t.strip()
+    ]
+    match_predicate = (
+        compile_match_predicate(raw_match_terms, use_regex=use_regex)
+        if raw_match_terms
+        else None
+    )
+    excluded_ids: tuple[str, ...] = tuple(
+        s.strip().lower()
+        for s in (getattr(args, "exclude_session_id", None) or [])
+        if isinstance(s, str) and s.strip()
+    )
     if getattr(args, "evidence", None):
+        if args.session_id and _is_excluded_session(args.session_id, excluded_ids):
+            raise ValueError("session_id_excluded")
         import read_claude_evidence as reader
 
-        return reader.read_page(
+        result = reader.read_page(
             Path(args.evidence),
             turn_ids=args.turn_id or None,
             session_id=args.session_id,
@@ -2643,6 +3474,25 @@ def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
             match_terms=args.match,
             verify_full_prefix=args.verify_full_prefix,
         )
+        sel_sid = (result.get("summary") or {}).get("session_id") or args.session_id
+        if sel_sid and _is_excluded_session(str(sel_sid), excluded_ids):
+            raise ValueError("session_id_excluded")
+        next_off = (result.get("page") or {}).get("next_offset")
+        if next_off is not None:
+            result["next_commands"] = [
+                _build_read_next_command(
+                    SCRIPT_PATH,
+                    args,
+                    session_id=args.session_id,
+                    offset=next_off,
+                    limit=args.limit,
+                    include_match=True,
+                    evidence_path=str(args.evidence),
+                )
+            ]
+        else:
+            result.setdefault("next_commands", [])
+        return result
 
     # Standalone direct session read (no prior evidence file required!)
     if not args.session_id:
@@ -2654,9 +3504,20 @@ def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
         if not getattr(args, "_home_explicit", True)
         else None
     )
-    root = Path(args.claude_home or env_claude or home / ".claude").expanduser().resolve()
-    if is_blocked_store_path(root):
+    raw_root = Path(args.claude_home or env_claude or home / ".claude").expanduser()
+    raw_root_stop = home if raw_root.is_relative_to(home) else raw_root
+    if is_blocked_or_sentinel_path(raw_root, stop_at=raw_root_stop):
         raise ValueError("blocked_store_path")
+    root = raw_root.resolve()
+    root_stop = home if root.is_relative_to(home) else root
+    if is_blocked_or_sentinel_path(root, stop_at=root_stop):
+        raise ValueError("blocked_store_path")
+
+    project_root: str | None = None
+    if args.scope == "project":
+        project_root = normalized(args.project_root or git_root(args.cwd) or args.cwd)
+        if project_root is None:
+            raise ValueError("invalid_project_root")
 
     archive_root = resolve_archive_root(
         store_root=root,
@@ -2664,55 +3525,88 @@ def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
         no_archive=bool(getattr(args, "no_archive", False)),
         home=home if getattr(args, "_home_explicit", False) else None,
     )
-    project_roots = [root / "projects"]
+    project_roots: list[tuple[Path, Path]] = [(root / "projects", root)]
     if archive_root is not None and (archive_root / "claude" / "projects").is_dir():
-        project_roots.append(archive_root / "claude" / "projects")
+        project_roots.append((archive_root / "claude" / "projects", archive_root))
 
     target_prefix = args.session_id.lower()
-    matched_by_key: dict[tuple[str, str], tuple[Path, str, str]] = {}
-    for projects in project_roots:
-        if not projects.is_dir():
+    # Key by (proj_slug, sid, aid) so live wins over archive within the SAME project dir
+    # while distinct project dirs carrying the same session ID are detected cleanly!
+    matched_by_key: dict[tuple[str, str, str], tuple[Path, str, str, str, Path]] = {}
+    for projects, stop_root in project_roots:
+        if not projects.is_dir() or is_blocked_or_sentinel_path(projects, stop_at=stop_root):
             continue
-        for proj_dir in sorted(p for p in projects.iterdir() if p.is_dir()):
-            for main_p in sorted(
-                p for p in proj_dir.iterdir() if p.is_file() and is_jsonl_or_zst_path(p)
-            ):
+        try:
+            proj_dirs = sorted(p for p in projects.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        for proj_dir in proj_dirs:
+            if is_blocked_or_sentinel_path(proj_dir, stop_at=stop_root):
+                continue
+            try:
+                proj_children = sorted(proj_dir.iterdir())
+            except OSError:
+                continue
+            for main_p in proj_children:
+                if not main_p.is_file() or not is_jsonl_or_zst_path(main_p):
+                    continue
+                if is_blocked_or_sentinel_path(main_p, stop_at=stop_root):
+                    continue
                 sid_clean = strip_jsonl_suffix(main_p.name).lower()
                 if UUID_RE.fullmatch(sid_clean) and sid_clean.startswith(target_prefix):
-                    matched_by_key.setdefault((sid_clean, "main"), (main_p.resolve(), sid_clean, "main"))
-            for sub_dir in sorted(proj_dir.iterdir()):
+                    matched_by_key.setdefault(
+                        (proj_dir.name, sid_clean, "main"),
+                        (main_p.resolve(), sid_clean, "main", proj_dir.name, stop_root),
+                    )
+            for sub_dir in proj_children:
                 if not sub_dir.is_dir() or not UUID_RE.fullmatch(sub_dir.name):
                     continue
                 if not sub_dir.name.lower().startswith(target_prefix):
                     continue
+                if is_blocked_or_sentinel_path(sub_dir, stop_at=stop_root):
+                    continue
                 sid_clean = sub_dir.name.lower()
                 for sub_root in (sub_dir / "subagents", sub_dir / "workflows"):
-                    if not sub_root.is_dir():
+                    if not sub_root.is_dir() or is_blocked_or_sentinel_path(
+                        sub_root, stop_at=stop_root
+                    ):
                         continue
                     for ap in sorted(
-                        p for p in sub_root.rglob("*") if p.is_file() and is_jsonl_or_zst_path(p)
+                        p
+                        for p in sub_root.rglob("*")
+                        if p.is_file()
+                        and is_jsonl_or_zst_path(p)
+                        and not is_blocked_or_sentinel_path(p, stop_at=stop_root)
                     ):
                         if ap.name in {"journal.jsonl", "journal.jsonl.zst"}:
                             continue
                         aid = _workflow_agent_id(ap, sub_dir)
-                        matched_by_key.setdefault((sid_clean, aid), (ap.resolve(), sid_clean, aid))
-    matched_files: list[tuple[Path, str, str]] = list(matched_by_key.values())
+                        matched_by_key.setdefault(
+                            (proj_dir.name, sid_clean, aid),
+                            (ap.resolve(), sid_clean, aid, proj_dir.name, stop_root),
+                        )
+    matched_files = list(matched_by_key.values())
 
-    sids = {sid for _, sid, _ in matched_files}
+    sids = {sid for _, sid, _, _, _ in matched_files}
     if len(sids) != 1:
         raise ValueError("session_id_ambiguous" if sids else "session_id_not_found")
     resolved_sid = sids.pop()
+    if _is_excluded_session(resolved_sid, excluded_ids):
+        raise ValueError("session_id_excluded")
+
+    distinct_proj_dirs = {proj_slug for _, _, _, proj_slug, _ in matched_files}
+    if len(distinct_proj_dirs) > 1:
+        raise ValueError("session_id_ambiguous")
+
     if args.agent_id is not None:
-        matched_files = [
-            item for item in matched_files if item[2] == args.agent_id
-        ]
+        matched_files = [item for item in matched_files if item[2] == args.agent_id]
     else:
         # Default to main transcript unless none exists.
         mains_only = [item for item in matched_files if item[2] == "main"]
         if mains_only:
             matched_files = mains_only
 
-    dedup: list[tuple[Path, str, str]] = []
+    dedup: list[tuple[Path, str, str, str, Path]] = []
     seen_p: set[Path] = set()
     for item in matched_files:
         if item[0] not in seen_p:
@@ -2720,10 +3614,60 @@ def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
             dedup.append(item)
 
     records_out: list[dict[str, Any]] = []
+    tail_buf: deque[dict[str, Any]] | None = deque(maxlen=tail_n) if tail_n is not None else None
+    tail_total = 0
+    pending_tools: list[tuple[str | None, dict[str, Any]]] = []
     redactions = 0
     suppressed = 0
-    match_terms = [t.casefold() for t in args.match if t.strip()]
-    lazy_redact = not match_terms
+    match_terms = raw_match_terms
+    lazy_mode = not match_terms
+    page_lo = args.offset
+    page_hi = args.offset + args.limit
+    read_diag = Diagnostic()
+    observed_locations: set[str] = set()
+
+    def _kind_allowed(raw_kind: str) -> bool:
+        return kinds_filter is None or normalize_record_kind(raw_kind) in kinds_filter
+
+    include_tools = bool(args.include_tool_outline) and _kind_allowed("tool")
+
+    def _push_tail(
+        rec_obj: dict[str, Any],
+        tool_by_id: dict[str, dict[str, Any]],
+        *,
+        tool_id: str | None = None,
+    ) -> None:
+        nonlocal tail_total
+        assert tail_buf is not None
+        tail_total += 1
+        if len(tail_buf) == tail_buf.maxlen:
+            evicted = tail_buf[0]
+            evicted_tid = evicted.get("_tool_id")
+            if isinstance(evicted_tid, str):
+                tool_by_id.pop(evicted_tid, None)
+        if tool_id is not None:
+            rec_obj["_tool_id"] = tool_id
+            tool_by_id[tool_id] = rec_obj
+        tail_buf.append(rec_obj)
+
+    def _flush_pending_tools(
+        tool_by_id: dict[str, dict[str, Any]],
+        *,
+        count: int | None = None,
+    ) -> None:
+        if not pending_tools:
+            return
+        assert match_predicate is not None
+        to_flush = pending_tools if count is None else pending_tools[:count]
+        for tid, trec in to_flush:
+            if tid is not None:
+                tool_by_id.pop(tid, None)
+            if match_predicate(json.dumps(trec.get("tool") or {}, ensure_ascii=False)):
+                _push_tail(trec, tool_by_id)
+        if count is None:
+            pending_tools.clear()
+        else:
+            del pending_tools[:count]
 
     def _add_text_rec(
         sid: str,
@@ -2733,9 +3677,29 @@ def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
         disp_file: str,
         line_no: int,
         txt: str,
+        tool_by_id: dict[str, dict[str, Any]],
     ) -> None:
         nonlocal redactions, suppressed
-        if lazy_redact:
+        if not _kind_allowed(role_name):
+            return
+        if lazy_mode:
+            if tail_buf is not None:
+                _push_tail(
+                    {
+                        "session_id": sid,
+                        "agent_id": aid,
+                        "kind": role_name,
+                        "role": role_name,
+                        "timestamp_utc": ts_iso,
+                        "file": disp_file,
+                        "line": line_no,
+                        "_raw_text": txt,
+                    },
+                    tool_by_id,
+                )
+                return
+            idx = len(records_out)
+            in_page = page_lo <= idx < page_hi
             records_out.append(
                 {
                     "session_id": sid,
@@ -2745,57 +3709,87 @@ def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
                     "timestamp_utc": ts_iso,
                     "file": disp_file,
                     "line": line_no,
-                    "_raw_text": txt,
+                    "_raw_text": txt if in_page else None,
                 }
             )
             return
         clean, r_cnt, sup_r = redact_record_text(txt)
+        # Match against FULL redacted text BEFORE 4,000-char truncation!
+        assert match_predicate is not None
+        if not match_predicate(clean):
+            return
         redactions += r_cnt
         if sup_r:
             suppressed += 1
-        records_out.append(
-            {
-                "session_id": sid,
-                "agent_id": aid,
-                "kind": role_name,
-                "role": role_name,
-                "timestamp_utc": ts_iso,
-                "file": disp_file,
-                "line": line_no,
-                "text": clean[:4000],
-                "truncated": len(clean) > 4000,
-                "suppression_reason": sup_r,
-            }
+        excerpt, was_trunc, excerpt_offset = _excerpt_around_match(
+            clean, match_terms, max_chars=4000, use_regex=use_regex
         )
+        rec_obj: dict[str, Any] = {
+            "session_id": sid,
+            "agent_id": aid,
+            "kind": role_name,
+            "role": role_name,
+            "timestamp_utc": ts_iso,
+            "file": disp_file,
+            "line": line_no,
+            "text": excerpt,
+            "truncated": was_trunc,
+            "suppression_reason": sup_r,
+        }
+        if excerpt_offset:
+            rec_obj["excerpt_offset"] = excerpt_offset
+        if tail_buf is not None:
+            _push_tail(rec_obj, tool_by_id)
+        else:
+            records_out.append(rec_obj)
 
-    for file_path, sid, aid in dedup:
+    for file_path, sid, aid, _proj_slug, stop_root in dedup:
+        if is_blocked_or_sentinel_path(file_path, stop_at=stop_root):
+            raise ValueError("blocked_store_path")
+        read_diag.counts["files_considered"] += 1
         tool_by_id: dict[str, dict[str, Any]] = {}
         disp_file = sanitize_display_path(str(file_path))
         try:
             with open_binary_maybe_zst(file_path) as handle:
+                read_diag.counts["files_read"] += 1
+                read_diag.counts["scan_passes"] += 1
+                read_diag.counts["transcript_files_read"] += 1
                 for line_no, raw in enumerate(handle, 1):
+                    read_diag.counts["lines_seen"] += 1
                     if line_no == 1 and is_null_byte_corrupted(raw):
+                        read_diag.counts["null_byte_corrupted_files"] += 1
+                        read_diag.warn("null_byte_corrupted_file", partial=False)
                         break
                     if not raw.strip() or len(raw) > MAX_LINE_BYTES:
+                        if len(raw) > MAX_LINE_BYTES:
+                            read_diag.counts["oversized_records"] += 1
+                            read_diag.warn("oversized_record_skipped")
                         continue
-                    if any(m in raw[:512] for m in FAST_SKIP_TYPE_MARKERS):
+                    if _should_fast_skip_line(raw, locate_mode=False):
+                        read_diag.counts["records_read"] += 1
+                        read_diag.counts["fast_skipped_records"] += 1
                         continue
                     try:
                         rec = loads_json(raw)
                     except (ValueError, UnicodeError):
+                        read_diag.counts["malformed_records"] += 1
+                        read_diag.warn("malformed_record")
                         continue
                     if not isinstance(rec, dict):
+                        read_diag.counts["non_object_records"] += 1
                         continue
+                    read_diag.counts["records_read"] += 1
+                    rec_cwd = normalized(rec.get("cwd", "")) or ""
+                    if rec_cwd:
+                        observed_locations.add(rec_cwd)
                     kind = rec.get("type")
                     ts = event_time(rec.get("timestamp"))
                     ts_iso = utc(ts) if ts else ""
                     if kind == "user":
-                        lbl, _ = origin(rec, aid != "main")
-                        if lbl in {"human", "agent_prompt", "scheduled", "peer", "unknown"}:
-                            txt = text_blocks(rec)
-                            if txt:
-                                _add_text_rec(sid, aid, "user", ts_iso, disp_file, line_no, txt)
-                        elif lbl == "tool_result" and args.include_tool_outline:
+                        rec_blocks = blocks(rec)
+                        if include_tools and any(
+                            b.get("type") == "tool_result" for b in rec_blocks
+                        ):
                             res_meta = rec.get("toolUseResult")
                             code = next(
                                 (
@@ -2806,28 +3800,93 @@ def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
                                 ),
                                 None,
                             )
-                            for blk in blocks(rec):
+                            for blk in rec_blocks:
                                 if blk.get("type") == "tool_result":
                                     tid = blk.get("tool_use_id")
                                     if isinstance(tid, str) and tid in tool_by_id:
-                                        if code is not None:
-                                            tool_by_id[tid]["exit_code"] = code
-                                        elif blk.get("is_error"):
-                                            tool_by_id[tid]["exit_code"] = 1
+                                        ec_val = (
+                                            code
+                                            if code is not None
+                                            else (1 if blk.get("is_error") else None)
+                                        )
+                                        if ec_val is not None:
+                                            if lazy_mode:
+                                                tool_by_id[tid]["_exit_code"] = ec_val
+                                            else:
+                                                tool_by_id[tid]["exit_code"] = ec_val
+                        if pending_tools:
+                            _flush_pending_tools(tool_by_id)
+                        lbl, _ = origin(rec, aid != "main")
+                        if lbl in {"human", "agent_prompt", "scheduled", "peer", "unknown"}:
+                            txt = text_blocks(rec)
+                            if txt:
+                                _add_text_rec(
+                                    sid, aid, "user", ts_iso, disp_file, line_no, txt, tool_by_id
+                                )
                     elif kind == "assistant":
                         txt = text_blocks(rec)
                         if txt:
-                            _add_text_rec(sid, aid, "assistant", ts_iso, disp_file, line_no, txt)
-                        if args.include_tool_outline:
-                            for blk in blocks(rec):
+                            if pending_tools:
+                                _flush_pending_tools(tool_by_id)
+                            _add_text_rec(
+                                sid, aid, "assistant", ts_iso, disp_file, line_no, txt, tool_by_id
+                            )
+                        rec_blocks = blocks(rec)
+                        if project_root is not None:
+                            for blk in rec_blocks:
+                                if blk.get("type") == "tool_use":
+                                    tpaths, tworkdirs, _ = tool_paths(
+                                        str(blk.get("name") or ""),
+                                        blk.get("input"),
+                                        rec_cwd,
+                                    )
+                                    observed_locations.update(tpaths)
+                                    observed_locations.update(tworkdirs)
+                        if include_tools:
+                            for blk in rec_blocks:
                                 if blk.get("type") == "tool_use":
                                     tname = str(blk.get("name") or "unknown")
-                                    outline = summarize_tool_call(tname, blk.get("input"))
                                     tid = blk.get("id")
-                                    if isinstance(tid, str):
-                                        tool_by_id[tid] = outline
-                                    records_out.append(
-                                        {
+                                    if lazy_mode:
+                                        if tail_buf is not None:
+                                            tool_rec: dict[str, Any] = {
+                                                "session_id": sid,
+                                                "agent_id": aid,
+                                                "kind": "tool",
+                                                "role": "tool",
+                                                "timestamp_utc": ts_iso,
+                                                "file": disp_file,
+                                                "line": line_no,
+                                                "_raw_tool_name": tname,
+                                                "_raw_tool_input": blk.get("input"),
+                                                "_exit_code": None,
+                                            }
+                                            _push_tail(
+                                                tool_rec,
+                                                tool_by_id,
+                                                tool_id=tid if isinstance(tid, str) else None,
+                                            )
+                                        else:
+                                            idx = len(records_out)
+                                            in_page = page_lo <= idx < page_hi
+                                            tool_rec = {
+                                                "session_id": sid,
+                                                "agent_id": aid,
+                                                "kind": "tool",
+                                                "role": "tool",
+                                                "timestamp_utc": ts_iso,
+                                                "file": disp_file,
+                                                "line": line_no,
+                                                "_raw_tool_name": tname if in_page else None,
+                                                "_raw_tool_input": blk.get("input") if in_page else None,
+                                                "_exit_code": None,
+                                            }
+                                            if in_page and isinstance(tid, str):
+                                                tool_by_id[tid] = tool_rec
+                                            records_out.append(tool_rec)
+                                    else:
+                                        outline = summarize_tool_call(tname, blk.get("input"))
+                                        tool_obj = {
                                             "session_id": sid,
                                             "agent_id": aid,
                                             "kind": "tool",
@@ -2837,62 +3896,115 @@ def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
                                             "line": line_no,
                                             "tool": outline,
                                         }
-                                    )
+                                        if isinstance(tid, str):
+                                            tool_by_id[tid] = outline
+                                        if tail_buf is not None:
+                                            pending_tools.append(
+                                                (tid if isinstance(tid, str) else None, tool_obj)
+                                            )
+                                            if len(pending_tools) >= 512:
+                                                _flush_pending_tools(tool_by_id, count=1)
+                                        else:
+                                            records_out.append(tool_obj)
+            if pending_tools:
+                _flush_pending_tools(tool_by_id)
+        except ArchiveCorruptError:
+            read_diag.counts["io_errors"] += 1
+            read_diag.warn("archive_corrupt")
+            continue
         except OSError:
+            read_diag.counts["io_errors"] += 1
+            read_diag.warn("source_io_error")
             continue
 
-    if match_terms:
-        records_out = [
-            r
-            for r in records_out
-            if any(
-                term in (str(r.get("text") or "") + " " + json.dumps(r.get("tool") or {})).casefold()
-                for term in match_terms
+    if project_root is not None:
+        in_project = any(under(loc, project_root) for loc in observed_locations)
+        if not in_project and not observed_locations:
+            encoded_proj = re.sub(r"[^A-Za-z0-9]", "-", project_root).lower()
+            in_project = any(
+                slug.lower() == encoded_proj or slug.lower().startswith(encoded_proj + "-")
+                for slug in distinct_proj_dirs
             )
-        ]
+        if not in_project and not read_diag.codes:
+            raise ValueError("session_outside_project_scope")
 
-    total = len(records_out)
-    page_slice = records_out[args.offset : args.offset + args.limit]
-    if lazy_redact:
+    if tail_buf is not None:
+        total = tail_total
+        assert tail_n is not None
+        eff_offset = max(0, total - tail_n)
+        eff_limit = tail_n
+        page_slice = list(tail_buf)
+    else:
+        if match_predicate is not None:
+            # Text records were already filtered against FULL redacted text in `_add_text_rec`.
+            # Filter tool records now that `tool_result` exit codes have been attached.
+            records_out = [
+                r
+                for r in records_out
+                if r.get("role") != "tool"
+                or match_predicate(json.dumps(r.get("tool") or {}, ensure_ascii=False))
+            ]
+        total = len(records_out)
+        eff_offset = args.offset
+        eff_limit = args.limit
+        page_slice = records_out[eff_offset : eff_offset + eff_limit]
+
+    if lazy_mode:
         finalized: list[dict[str, Any]] = []
         for rec in page_slice:
+            rec.pop("_tool_id", None)
             if "_raw_text" in rec:
-                clean, r_cnt, sup_r = redact_record_text(rec.pop("_raw_text"))
+                raw_txt = rec.pop("_raw_text") or ""
+                clean, r_cnt, sup_r = redact_record_text(raw_txt)
                 redactions += r_cnt
                 if sup_r:
                     suppressed += 1
                 rec["text"] = clean[:4000]
                 rec["truncated"] = len(clean) > 4000
                 rec["suppression_reason"] = sup_r
+            elif "_raw_tool_name" in rec:
+                tname = rec.pop("_raw_tool_name") or "unknown"
+                tinput = rec.pop("_raw_tool_input", None)
+                ec = rec.pop("_exit_code", None)
+                rec["tool"] = summarize_tool_call(tname, tinput, exit_code=ec)
             finalized.append(rec)
         page_slice = finalized
 
     pagination = build_pagination(
         total_records=total,
-        offset=args.offset,
-        limit=args.limit,
+        offset=eff_offset,
+        limit=eff_limit,
     )
-    next_offset = args.offset + len(page_slice) if args.offset + len(page_slice) < total else None
+    next_offset = eff_offset + len(page_slice) if eff_offset + len(page_slice) < total else None
     next_cmds = []
     if next_offset is not None:
         next_cmds.append(
-            f'uv run --no-project --with tzdata -- python "{SCRIPT_PATH}" '
-            f"--mode read --session-id {resolved_sid} --offset {next_offset} --limit {args.limit}"
+            _build_read_next_command(
+                SCRIPT_PATH,
+                args,
+                session_id=resolved_sid,
+                offset=next_offset,
+                limit=eff_limit,
+                include_match=True,
+            )
         )
 
+    read_status = (
+        "partial" if read_diag.status in {"partial", "unavailable"} else "complete"
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "source_agent": "claude-code",
         "mode": "read",
         "summary": {
             "harness": "claude",
-            "status": "complete",
+            "status": read_status,
             "session_id": resolved_sid,
             "total_records": total,
             "page": pagination["page"],
             "total_pages": pagination["total_pages"],
-            "offset": args.offset,
-            "limit": args.limit,
+            "offset": eff_offset,
+            "limit": eff_limit,
             "include_tool_outline": args.include_tool_outline,
             "redactions": redactions,
             "records_suppressed": suppressed,
@@ -2900,7 +4012,7 @@ def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
         "session": {
             "session_id": resolved_sid,
             "agent_id": args.agent_id or "main",
-            "files": [sanitize_display_path(str(p)) for p, _, _ in dedup],
+            "files": [sanitize_display_path(str(p)) for p, _, _, _, _ in dedup],
         },
         "pagination": pagination,
         "next_commands": next_cmds,
@@ -2912,13 +4024,17 @@ def read_session_direct(args: argparse.Namespace) -> dict[str, Any]:
             "generated_at_utc": utc(datetime.now(timezone.utc)),
         },
         "page": {
-            "offset": args.offset,
-            "limit": args.limit,
+            "offset": eff_offset,
+            "limit": eff_limit,
             "total_records": total,
             "next_offset": next_offset,
         },
         "records": page_slice,
-        "diagnostics": {"status": "complete", "complete": True, "sources": {}},
+        "diagnostics": {
+            "status": read_status,
+            "complete": read_status == "complete",
+            "sources": {"read": read_diag.as_dict()},
+        },
     }
 
 
@@ -2938,6 +4054,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--session-id",
         help="Exact Claude session UUID or unambiguous prefix; never a Codex thread ID",
+    )
+    parser.add_argument(
+        "--exclude-session-id",
+        action="append",
+        default=[],
+        help="Session UUID or prefix to exclude (repeatable; e.g. self-reference exclusion)",
     )
     parser.add_argument(
         "--match",
@@ -2973,8 +4095,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--sources",
         help="Comma-separated history,sessions,subagents,git,notes; notes are opt-in",
     )
+    parser.add_argument(
+        "--no-git",
+        action="store_true",
+        help="Skip git log collection even in --mode evidence",
+    )
     parser.add_argument("--machine", default=platform.node() or "unknown")
-    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    parser.add_argument("--format", choices=("markdown", "json", "text"), default="markdown")
     parser.add_argument(
         "--output", help="Atomically write private evidence instead of stdout"
     )
@@ -2988,6 +4115,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=30)
     parser.add_argument("--page", type=int, default=None, help="1-based page alias for --offset/--limit")
     parser.add_argument("--page-size", type=int, default=None, help="Records per page alias for --limit")
+    parser.add_argument(
+        "--tail",
+        type=int,
+        default=None,
+        help="Return the last N matching records in direct --mode read (bounded memory)",
+    )
+    parser.add_argument(
+        "--kinds",
+        action="append",
+        default=[],
+        help="Filter --mode read records by kind (repeatable/comma-separated: user,assistant,tool,error,swarm)",
+    )
+    parser.add_argument(
+        "--regex",
+        action="store_true",
+        help="Treat --match terms as case-insensitive regular expressions in direct --mode read",
+    )
     parser.add_argument("--no-cache", action="store_true", help="Disable the read-only sidecar metadata index cache")
     parser.add_argument("--cache-path", default=None, help="Override path to the read-only sidecar SQLite index")
     parser.add_argument("--archive-dir", default=None, help="Override cold-archive directory (default ~/.local/share/session-archive)")
@@ -3014,38 +4158,53 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args._home_explicit = args.home is not None
     if args.home is None:
         args.home = str(Path.home())
-    if args.mode == "locate" and not any(term.strip() for term in args.match):
-        parser.error("locator_requires_nonempty_match")
     if args.mode == "read" and not (args.session_id or args.evidence):
         parser.error("read_requires_session_id_or_evidence")
+    if args.tail is not None and args.tail <= 0:
+        parser.error("invalid_tail")
+    if args.kinds:
+        try:
+            parse_kinds_filter(args.kinds)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.sources and (not all(name in SOURCES for name in args.sources.split(","))):
         parser.error("invalid_source_filter")
     if args.prompt_preview_chars < 0 or args.activity_gap_minutes <= 0:
         parser.error("invalid_numeric_limit")
     if args.page is not None:
         if args.page < 1:
-            parser.error("invalid_page")
+            parser.error("invalid_pagination")
         page_size = args.page_size if args.page_size is not None else args.limit
         if page_size < 1:
-            parser.error("invalid_page_size")
+            parser.error("invalid_pagination")
         args.offset = (args.page - 1) * page_size
         args.limit = page_size
     elif args.page_size is not None:
         if args.page_size < 1:
-            parser.error("invalid_page_size")
+            parser.error("invalid_pagination")
         args.limit = args.page_size
+    if args.offset < 0 or args.limit <= 0:
+        parser.error("invalid_pagination")
     if args.session_id and not re.fullmatch(r"[0-9a-fA-F-]{4,36}", args.session_id):
         parser.error("invalid_session_id_prefix")
     if args.mode != "read" and args.scope == "session" and not args.session_id:
         parser.error("session_scope_requires_session_id")
     args.session_id = args.session_id.lower() if args.session_id else None
+    args.exclude_session_id = [
+        s.strip().lower() for s in (args.exclude_session_id or []) if s and s.strip()
+    ]
     args.match = [term for term in args.match if term.strip()]
+    if args.regex and args.match:
+        try:
+            compile_match_predicate(args.match, use_regex=True)
+        except ValueError as exc:
+            parser.error(str(exc))
     return args
 
 
 def markdown(payload: dict[str, Any]) -> str:
-    def inline(value: str) -> str:
-        return value.replace("\n", " ").replace("|", "\\|")
+    def inline(value: Any) -> str:
+        return str(value or "").replace("\n", " ").replace("|", "\\|")
 
     if payload.get("mode") == "read":
         summary = payload.get("summary") or {}
@@ -3192,6 +4351,77 @@ def markdown(payload: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def format_text(payload: dict[str, Any]) -> str:
+    mode = str(payload.get("mode") or "evidence")
+    diag = payload.get("diagnostics") or {}
+    summary = payload.get("summary") or {}
+    status = str(diag.get("status") or summary.get("status") or "complete")
+    next_cmds = payload.get("next_commands") or []
+    next_cmd = next_cmds[0] if next_cmds else None
+
+    if mode == "read":
+        sid = str(
+            summary.get("session_id")
+            or (payload.get("session") or {}).get("session_id")
+            or (payload.get("selection") or {}).get("session_id")
+            or "evidence"
+        )
+        adapted_records = [
+            {**rec, "tools": [rec["tool"]]}
+            if isinstance(rec.get("tool"), dict) and not rec.get("tools")
+            else rec
+            for rec in (payload.get("records") or [])
+        ]
+        pagination = payload.get("pagination") or payload.get("page") or {}
+        return format_read_records_text(
+            harness="claude",
+            session_id=sid,
+            records=adapted_records,
+            pagination=pagination,
+            title=str(summary.get("title") or ""),
+            status=status,
+            next_command=next_cmd,
+        )
+
+    rng = payload.get("range") or {}
+    window_label = f"{rng.get('start_local', '')}..{rng.get('end_exclusive_local', '')}"
+
+    if mode == "locate":
+        loc = payload.get("locator") or {}
+        items = list(loc.get("candidates") or [])
+        total_matched = int(loc.get("candidate_count", len(items)))
+        return format_locate_text(
+            harness="claude",
+            items=items,
+            total_matched=total_matched,
+            status=status,
+            window_label=window_label,
+            next_command=next_cmd,
+        )
+
+    sessions = payload.get("sessions") or []
+    lines = [
+        f"[claude|evidence|{status}] window={window_label} sessions={len(sessions)} turns={summary.get('turns', 0)}"
+    ]
+    for sess in sessions:
+        sid = str(sess.get("id") or "")
+        ts = str(
+            sess.get("last_selected_event_utc")
+            or sess.get("first_selected_event_utc")
+            or "-"
+        )
+        if len(ts) >= 19 and "T" in ts:
+            ts = ts[:19].replace("T", " ")
+        turns_n = int(sess.get("turn_count") or 0)
+        sub_n = int(sess.get("subagent_transcripts") or 0)
+        sub_part = f" subagents={sub_n}" if sub_n else ""
+        st_part = " [zst]" if sess.get("storage") == "archived_zst" else ""
+        lines.append(f"- [claude] {sid} ({ts}) turns={turns_n}{sub_part}{st_part}")
+    if next_cmd:
+        lines.append(f"NEXT: {next_cmd}")
+    return "\n".join(lines) + "\n"
+
+
 def write_private(path: Path, content: str) -> dict[str, Any]:
     return atomic_write_text(path.expanduser(), content, mode=0o600)
 
@@ -3204,11 +4434,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.mode == "read"
             else Collector(args).build()
         )
-        content = (
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-            if args.format == "json"
-            else markdown(payload)
-        )
+        if args.format == "json":
+            content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        elif args.format == "text":
+            content = format_text(payload)
+        else:
+            content = markdown(payload)
         mode = payload.get("mode", args.mode)
         diag = payload.get("diagnostics") or {}
         status = str(diag.get("status") or "complete")

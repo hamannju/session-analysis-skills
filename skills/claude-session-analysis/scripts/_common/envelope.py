@@ -14,8 +14,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +54,6 @@ _SHELL_TOOL_NAMES = frozenset(
         "shell_command",
         "exec_command",
         "run_command",
-        "write_stdin",
     }
 )
 
@@ -112,9 +111,11 @@ _ALLOWLISTED_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "pytest": frozenset(),
 }
 
-_ENV_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_COMPOUND_SPLIT_RE = re.compile(r"(?:&&|\|\||[;\r\n])+")
+_ENV_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _TIMEOUT_DURATION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[smhdSMHD]?$")
+_MAX_SHELL_SCAN_CHARS = 2048
+_MAX_TOKENS_PER_SEGMENT = 16
+_MAX_TOKEN_CHARS = 256
 
 # Setup/preamble builtins skipped when chained before a substantive command (`cd /repo && pytest`).
 _PREAMBLE_BUILTINS = frozenset(
@@ -177,15 +178,216 @@ _UV_RUN_FLAGS_WITH_VALUE = frozenset(
 )
 
 
-def _tokenize_shell_segment(segment: str) -> list[str]:
-    # Take the head of any pipe chain inside this statement segment.
-    pipe_head = segment.split("|", 1)[0].strip()
-    if not pipe_head:
-        return []
-    try:
-        return shlex.split(pipe_head)
-    except ValueError:
-        return pipe_head.split()
+def _iter_shell_segments(command: str) -> Iterator[tuple[list[str], bool]]:
+    """Quote-aware, length-bounded shell tokenizer yielding `(pipe_head_tokens, is_ambiguous)`.
+
+    Scans at most `_MAX_SHELL_SCAN_CHARS` characters and extracts at most `_MAX_TOKENS_PER_SEGMENT`
+    tokens per statement segment. Never splits on `;`, `\\n`, `&&`, `||`, or `|` inside single
+    quotes, double quotes, backticks, or `$(...)` command substitutions. Signals `is_ambiguous=True`
+    on unclosed quotes/substitutions so callers fail closed to `"<shell>"`.
+    """
+    n = len(command)
+    limit = min(n, _MAX_SHELL_SCAN_CHARS)
+    truncated = n > _MAX_SHELL_SCAN_CHARS
+
+    tokens: list[str] = []
+    cur: list[str] = []
+    in_token = False
+    in_single = False
+    in_double = False
+    in_backtick = False
+    subst_depth = 0
+    double_subst_depth = 0
+    in_pipe_tail = False
+
+    def _flush_token() -> None:
+        nonlocal in_token
+        if in_token:
+            if not in_pipe_tail and len(tokens) < _MAX_TOKENS_PER_SEGMENT:
+                tokens.append("".join(cur))
+            cur.clear()
+            in_token = False
+
+    def _append_char(ch: str) -> None:
+        nonlocal in_token
+        in_token = True
+        if not in_pipe_tail and len(tokens) < _MAX_TOKENS_PER_SEGMENT and len(cur) < _MAX_TOKEN_CHARS:
+            cur.append(ch)
+
+    i = 0
+    while i < limit:
+        ch = command[i]
+
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                _append_char(ch)
+            i += 1
+            continue
+
+        if in_double:
+            if ch == "\\" and i + 1 < limit:
+                _append_char(command[i + 1])
+                i += 2
+                continue
+            if ch == "$" and i + 1 < limit and command[i + 1] == "(":
+                double_subst_depth += 1
+                _append_char("$")
+                _append_char("(")
+                i += 2
+                continue
+            if double_subst_depth > 0 and ch == ")":
+                double_subst_depth -= 1
+                _append_char(ch)
+                i += 1
+                continue
+            if ch == '"' and double_subst_depth == 0:
+                in_double = False
+                i += 1
+                continue
+            _append_char(ch)
+            i += 1
+            continue
+
+        if in_backtick:
+            if ch == "\\" and i + 1 < limit:
+                _append_char(command[i + 1])
+                i += 2
+                continue
+            if ch == "`":
+                in_backtick = False
+            else:
+                _append_char(ch)
+            i += 1
+            continue
+
+        # Outside quotes, check command-substitution nesting `$(...)`.
+        if subst_depth > 0:
+            if ch == "\\" and i + 1 < limit:
+                _append_char(command[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+                in_token = True
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                in_token = True
+                i += 1
+                continue
+            if ch == "`":
+                in_backtick = True
+                in_token = True
+                i += 1
+                continue
+            if ch == "$" and i + 1 < limit and command[i + 1] == "(":
+                subst_depth += 1
+                _append_char("$")
+                _append_char("(")
+                i += 2
+                continue
+            if ch == ")":
+                subst_depth -= 1
+            _append_char(ch)
+            i += 1
+            continue
+
+        # Top-level unquoted shell syntax.
+        if ch == "\\" and i + 1 < limit:
+            nxt = command[i + 1]
+            if nxt == "\n":
+                # Line continuation
+                i += 2
+                continue
+            _append_char(nxt)
+            i += 2
+            continue
+
+        if ch == "'":
+            in_single = True
+            in_token = True
+            i += 1
+            continue
+
+        if ch == '"':
+            in_double = True
+            in_token = True
+            i += 1
+            continue
+
+        if ch == "`":
+            in_backtick = True
+            in_token = True
+            i += 1
+            continue
+
+        if ch == "$" and i + 1 < limit and command[i + 1] == "(":
+            subst_depth += 1
+            _append_char("$")
+            _append_char("(")
+            i += 2
+            continue
+
+        if ch == "#" and not in_token:
+            while i < limit and command[i] not in ("\n", "\r"):
+                i += 1
+            continue
+
+        if ch in (";", "\n", "\r"):
+            _flush_token()
+            if tokens:
+                yield tokens, False
+                tokens = []
+            in_pipe_tail = False
+            i += 1
+            continue
+
+        if ch == "&" and i + 1 < limit and command[i + 1] == "&":
+            _flush_token()
+            if tokens:
+                yield tokens, False
+                tokens = []
+            in_pipe_tail = False
+            i += 2
+            continue
+
+        if ch == "|":
+            if i + 1 < limit and command[i + 1] == "|":
+                _flush_token()
+                if tokens:
+                    yield tokens, False
+                    tokens = []
+                in_pipe_tail = False
+                i += 2
+                continue
+            _flush_token()
+            in_pipe_tail = True
+            i += 1
+            continue
+
+        if ch.isspace():
+            _flush_token()
+            i += 1
+            continue
+
+        _append_char(ch)
+        i += 1
+
+    unclosed = in_single or in_double or in_backtick or subst_depth > 0 or double_subst_depth > 0
+    if unclosed:
+        if truncated and tokens:
+            # Scan limit hit inside a later argument after the command token was cleanly closed.
+            yield tokens, True
+        else:
+            yield [], True
+        return
+
+    _flush_token()
+    if tokens:
+        yield tokens, False
 
 
 def _summarize_tokens(tokens: list[str]) -> tuple[str, bool]:
@@ -277,13 +479,14 @@ def summarize_shell_command(command: str | list[str] | None) -> str:
         summary, _ = _summarize_tokens(tokens)
         return summary
 
-    segments = [seg.strip() for seg in _COMPOUND_SPLIT_RE.split(command) if seg.strip()]
-    if not segments:
-        return "<shell>"
-
     fallback: str | None = None
-    for seg in segments:
-        tokens = _tokenize_shell_segment(seg)
+    for tokens, is_ambiguous in _iter_shell_segments(command):
+        if is_ambiguous:
+            if tokens:
+                summary, is_preamble = _summarize_tokens(tokens)
+                if not is_preamble and summary != "<shell>":
+                    return summary
+            return "<shell>"
         if not tokens:
             continue
         summary, is_preamble = _summarize_tokens(tokens)
@@ -336,7 +539,7 @@ def summarize_tool_call(
     if low in _SHELL_TOOL_NAMES:
         raw_cmd: str | list[str] | None = None
         if isinstance(tool_input, dict):
-            for key in ("command", "cmd", "CommandLine", "chars"):
+            for key in ("command", "cmd", "CommandLine"):
                 val = tool_input.get(key)
                 if isinstance(val, (str, list)):
                     raw_cmd = val
@@ -389,11 +592,13 @@ def build_pagination(
     total = max(0, int(total_records))
     total_pages = max(1, (total + eff_limit - 1) // eff_limit)
     has_more = (eff_offset + eff_limit) < total
+    next_offset = (eff_offset + eff_limit) if has_more else None
     return {
         "page": eff_page,
         "page_size": eff_limit,
         "offset": eff_offset,
         "limit": eff_limit,
+        "next_offset": next_offset,
         "total_records": total,
         "total_pages": total_pages,
         "has_more": has_more,
@@ -431,6 +636,38 @@ def build_summary_lines(
     return [line1, line2, line3]
 
 
+def _write_stream_text(stream: Any, text: str) -> None:
+    """Write UTF-8 text to a CLI stream safely even under CP1252 or BrokenPipeError."""
+    if not text:
+        return
+    try:
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc and enc != "utf8" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
+    try:
+        stream.write(text)
+        stream.flush()
+    except UnicodeEncodeError:
+        try:
+            buf = getattr(stream, "buffer", None)
+            if buf is not None:
+                stream.flush()
+                buf.write(text.encode("utf-8", errors="replace"))
+                buf.flush()
+            else:
+                target_enc = getattr(stream, "encoding", None) or "ascii"
+                safe = text.encode(target_enc, errors="replace").decode(target_enc, errors="replace")
+                stream.write(safe)
+                stream.flush()
+        except BrokenPipeError:
+            return
+    except BrokenPipeError:
+        return
+
+
 def emit_cli_output(
     *,
     payload_text: str,
@@ -451,18 +688,14 @@ def emit_cli_output(
         if lines and " file=" not in lines[0]:
             kb = meta["bytes"] / 1024.0
             lines[0] = f"{lines[0]} file={output_path} ({kb:.1f} KB)"
-        for line in lines:
-            print(line, file=sys.stdout)
+        _write_stream_text(sys.stdout, "\n".join(lines) + ("\n" if lines else ""))
         return meta
 
-    sys.stdout.write(payload_text)
-    if payload_text and not payload_text.endswith("\n"):
-        sys.stdout.write("\n")
-    sys.stdout.flush()
+    out_text = payload_text + ("\n" if payload_text and not payload_text.endswith("\n") else "")
+    _write_stream_text(sys.stdout, out_text)
 
-    if mode_is_json_stdout:
-        for line in summary_lines:
-            print(line, file=sys.stderr)
+    if mode_is_json_stdout and summary_lines:
+        _write_stream_text(sys.stderr, "\n".join(summary_lines) + "\n")
     return None
 
 
@@ -471,3 +704,167 @@ def dump_compact_json(payload: dict[str, Any], *, pretty: bool = True) -> str:
     if pretty:
         return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+
+_VALID_READ_KINDS = frozenset({"user", "assistant", "tool", "error", "swarm"})
+_KIND_ALIASES: dict[str, str] = {
+    "user": "user",
+    "user_message": "user",
+    "user_input": "user",
+    "prompt": "user",
+    "assistant": "assistant",
+    "agent": "assistant",
+    "agent_message": "assistant",
+    "planner_response": "assistant",
+    "tool": "tool",
+    "tool_call": "tool",
+    "tool_use": "tool",
+    "tool_outline": "tool",
+    "error": "error",
+    "error_message": "error",
+    "swarm": "swarm",
+    "swarm_message": "swarm",
+}
+
+
+def normalize_record_kind(raw_kind: str) -> str:
+    """Map harness-specific record kind strings to canonical filter buckets."""
+    low = (raw_kind or "").strip().lower()
+    return _KIND_ALIASES.get(low, low)
+
+
+def parse_kinds_filter(raw_kinds: list[str] | None) -> frozenset[str] | None:
+    """Parse repeatable/comma-separated `--kinds` values into canonical buckets."""
+    if not raw_kinds:
+        return None
+    out: set[str] = set()
+    invalid: list[str] = []
+    for item in raw_kinds:
+        for part in str(item).split(","):
+            tok = part.strip().lower()
+            if not tok:
+                continue
+            mapped = _KIND_ALIASES.get(tok)
+            if mapped is None or mapped not in _VALID_READ_KINDS:
+                invalid.append(tok)
+            else:
+                out.add(mapped)
+    if invalid:
+        allowed = ", ".join(sorted(_VALID_READ_KINDS))
+        raise ValueError(f"Unknown --kinds value(s): {', '.join(invalid)}. Allowed: {allowed}")
+    return frozenset(out) if out else None
+
+
+def compile_match_predicate(
+    terms: list[str] | tuple[str, ...],
+    *,
+    use_regex: bool = False,
+) -> Any:
+    """Return a fast case-insensitive match predicate `(text: str) -> bool` (literal or regex)."""
+    cleaned = [t.strip() for t in terms if t and t.strip()]
+    if not cleaned:
+        return lambda _text: True
+    if use_regex:
+        try:
+            patterns = tuple(re.compile(t, re.IGNORECASE) for t in cleaned)
+        except re.error as exc:
+            raise ValueError(f"Invalid --regex pattern: {exc}") from exc
+        return lambda text: any(p.search(text) is not None for p in patterns)
+    lowered = tuple(t.casefold() for t in cleaned)
+    return lambda text: any(needle in text.casefold() for needle in lowered)
+
+
+def format_read_records_text(
+    *,
+    harness: str,
+    session_id: str,
+    records: list[dict[str, Any]],
+    pagination: dict[str, Any],
+    title: str = "",
+    status: str = "complete",
+    next_command: str | None = None,
+) -> str:
+    """Render paginated `--mode read` records as compact, LLM-friendly plain text."""
+    total = int(pagination.get("total_records", len(records)))
+    off = int(pagination.get("offset", 0))
+    shown_end = off + len(records)
+    range_str = f"{off + 1}-{shown_end}/{total}" if records else f"0/{total}"
+    title_part = f" | {title}" if title else ""
+    lines = [f"[{harness}|read|{status}] session={session_id} records={range_str}{title_part}"]
+    for rec in records:
+        ts = str(
+            rec.get("timestamp_utc")
+            or rec.get("ts_utc")
+            or rec.get("timestamp")
+            or rec.get("ts")
+            or "-"
+        )
+        if len(ts) >= 19 and "T" in ts:
+            ts = ts[:19].replace("T", " ")
+        kind = str(rec.get("kind") or rec.get("role") or rec.get("type") or "record").upper()
+        line_no = rec.get("line") or rec.get("line_no") or rec.get("step_index")
+        loc = f" L{line_no}" if line_no is not None else ""
+        text = str(rec.get("text") or rec.get("content") or rec.get("message") or "").strip()
+        tools = rec.get("tools") or rec.get("tool_outline") or []
+        tool_bits: list[str] = []
+        if isinstance(tools, list):
+            for t in tools:
+                if not isinstance(t, dict):
+                    continue
+                tname = str(t.get("tool") or "tool")
+                detail = t.get("cmd") or t.get("path") or ""
+                ec = t.get("exit_code")
+                ec_part = f"(rc={ec})" if ec is not None else ""
+                tool_bits.append(f"{tname}:{detail}{ec_part}" if detail else f"{tname}{ec_part}")
+        if not text and tool_bits:
+            lines.append(f"[{ts}{loc}] {kind}: " + "; ".join(tool_bits))
+        else:
+            lines.append(f"[{ts}{loc}] {kind}: {text}")
+            if tool_bits:
+                lines.append("  tools: " + "; ".join(tool_bits))
+    if next_command:
+        lines.append(f"NEXT: {next_command}")
+    return "\n".join(lines) + "\n"
+
+
+def format_locate_text(
+    *,
+    harness: str,
+    items: list[dict[str, Any]],
+    total_matched: int,
+    status: str,
+    window_label: str,
+    next_command: str | None = None,
+) -> str:
+    """Render locate candidates or timeline items as compact, LLM-friendly plain text."""
+    lines = [
+        f"[{harness}|locate|{status}] window={window_label} matched={total_matched} shown={len(items)}"
+    ]
+    for item in items:
+        h = str(item.get("harness") or harness)
+        sid = str(item.get("session_id") or item.get("conversation_id") or "")
+        ts = str(
+            item.get("last_ts_utc")
+            or item.get("event_time_max")
+            or item.get("last_hit_utc")
+            or item.get("last_event_utc")
+            or "-"
+        )
+        if len(ts) >= 19 and "T" in ts:
+            ts = ts[:19].replace("T", " ")
+        hits = item.get("hit_count")
+        if hits is None:
+            hits = item.get("match_hits")
+        hit_part = f" hits={hits}" if hits not in (None, 0) else ""
+        cls = str(item.get("classification") or "")
+        cls_part = f" [{cls}]" if cls and cls not in {"interactive_tui", "claude_session"} else ""
+        storage = str(item.get("storage") or "live")
+        st_part = " [zst]" if storage == "archived_zst" else ""
+        title = str(item.get("title") or "").strip()
+        cwd = str(item.get("cwd") or "").strip()
+        tail = title or cwd
+        tail_part = f" | {tail}" if tail else ""
+        lines.append(f"- [{h}] {sid} ({ts}){hit_part}{cls_part}{st_part}{tail_part}")
+    if next_command:
+        lines.append(f"NEXT: {next_command}")
+    return "\n".join(lines) + "\n"

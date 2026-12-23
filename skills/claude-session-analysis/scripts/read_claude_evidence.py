@@ -20,8 +20,10 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import extract_claude_session_evidence as collector  # noqa: E402
 from _common import (  # noqa: E402
+    ArchiveCorruptError,
     build_pagination,
     compute_bundle_sha256,
+    is_blocked_or_sentinel_path,
     is_jsonl_or_zst_path,
     is_zst_path,
     open_binary_maybe_zst,
@@ -71,7 +73,7 @@ def read_page(
     verify_full_prefix: bool = False,
 ) -> dict[str, Any]:
     if offset < 0 or not 1 <= limit <= 100:
-        raise ReaderError("invalid_page")
+        raise ReaderError("invalid_pagination")
     raw_evidence = evidence_path.read_bytes()
     evidence = json.loads(raw_evidence)
     if (
@@ -137,11 +139,15 @@ def read_page(
         for entry in evidence["source_manifest"]
         if entry["source"] in {"sessions", "subagents"}
     }
-    projects = (Path(evidence["paths"]["claude_home"]) / "projects").resolve()
+    claude_home_path = Path(evidence["paths"]["claude_home"]).expanduser()
+    if is_blocked_or_sentinel_path(claude_home_path, stop_at=claude_home_path):
+        raise ReaderError("source_not_authorized")
+    projects = (claude_home_path / "projects").resolve()
     raw_archive_dir = evidence["paths"].get("archive_dir")
+    archive_root_path = Path(raw_archive_dir).expanduser() if raw_archive_dir else None
     archive_projects = (
-        (Path(raw_archive_dir) / "claude" / "projects").resolve()
-        if raw_archive_dir
+        (archive_root_path / "claude" / "projects").resolve()
+        if archive_root_path is not None
         else None
     )
     candidates: list[dict[str, Any]] = []
@@ -155,13 +161,17 @@ def read_page(
         entry = manifest.get(filename)
         source = Path(filename)
         resolved_src = source.resolve()
-        in_allowed_root = resolved_src.is_relative_to(projects) or (
+        in_live_root = resolved_src.is_relative_to(projects)
+        in_arch_root = (
             archive_projects is not None and resolved_src.is_relative_to(archive_projects)
         )
+        in_allowed_root = in_live_root or in_arch_root
+        stop_root = claude_home_path if in_live_root else archive_root_path
         if (
             entry is None
             or not is_jsonl_or_zst_path(source)
             or not in_allowed_root
+            or is_blocked_or_sentinel_path(source, stop_at=stop_root)
         ):
             raise ReaderError("source_not_authorized")
         # Allow `appended_only_during_read`; reject only genuine mutations/replacements!
@@ -174,40 +184,120 @@ def read_page(
         full_hash = verify_full_prefix or (remaining <= LARGE_FILE_PREFIX_THRESHOLD)
         max_wanted_line = max(membership) if membership else 0
         digest = hashlib.sha256() if full_hash else None
+        span_digest = hashlib.sha256() if not full_hash else None
+        span_bytes_read = 0
         seen_lines: set[int] = set()
         tool_by_id: dict[str, dict[str, Any]] = {}
 
-        with open_binary_maybe_zst(source) as handle:
-            line = 0
-            while remaining:
-                if not full_hash and line >= max_wanted_line:
-                    break
-                raw = handle.readline(min(remaining, collector.MAX_LINE_BYTES + 1))
-                if not raw:
-                    raise ReaderError("source_truncated_recollect_evidence")
-                if digest is not None:
-                    digest.update(raw)
-                remaining -= len(raw)
-                line += 1
-                if len(raw) > collector.MAX_LINE_BYTES:
-                    while remaining and not raw.endswith(b"\n"):
-                        raw = handle.readline(min(remaining, collector.MAX_LINE_BYTES))
-                        if not raw:
-                            raise ReaderError("source_truncated_recollect_evidence")
-                        if digest is not None:
-                            digest.update(raw)
-                        remaining -= len(raw)
-                    if line in membership:
-                        raise ReaderError("indexed_record_oversized")
-                    continue
-                if line not in membership:
-                    if include_tool_outline and tool_by_id and b'"tool_result"' in raw:
-                        try:
-                            tr_rec = json.loads(raw.decode("utf-8").removeprefix("\ufeff"))
-                        except (ValueError, UnicodeError):
-                            tr_rec = None
-                        if isinstance(tr_rec, dict) and tr_rec.get("type") == "user":
-                            res_meta = tr_rec.get("toolUseResult")
+        try:
+            with open_binary_maybe_zst(source) as handle:
+                line = 0
+                while remaining:
+                    if not full_hash and line >= max_wanted_line:
+                        break
+                    raw = handle.readline(min(remaining, collector.MAX_LINE_BYTES + 1))
+                    if not raw:
+                        raise ReaderError("source_truncated_recollect_evidence")
+                    if digest is not None:
+                        digest.update(raw)
+                    elif span_digest is not None:
+                        span_digest.update(raw)
+                        span_bytes_read += len(raw)
+                    remaining -= len(raw)
+                    line += 1
+                    if len(raw) > collector.MAX_LINE_BYTES:
+                        while remaining and not raw.endswith(b"\n"):
+                            raw = handle.readline(min(remaining, collector.MAX_LINE_BYTES))
+                            if not raw:
+                                raise ReaderError("source_truncated_recollect_evidence")
+                            if digest is not None:
+                                digest.update(raw)
+                            elif span_digest is not None:
+                                span_digest.update(raw)
+                                span_bytes_read += len(raw)
+                            remaining -= len(raw)
+                        if line in membership:
+                            raise ReaderError("indexed_record_oversized")
+                        continue
+                    if line not in membership:
+                        if include_tool_outline and tool_by_id and b'"tool_result"' in raw:
+                            try:
+                                tr_rec = json.loads(raw.decode("utf-8").removeprefix("\ufeff"))
+                            except (ValueError, UnicodeError):
+                                tr_rec = None
+                            if isinstance(tr_rec, dict) and tr_rec.get("type") == "user":
+                                res_meta = tr_rec.get("toolUseResult")
+                                code = next(
+                                    (
+                                        res_meta[k]
+                                        for k in ("exit_code", "exitCode", "code")
+                                        if isinstance(res_meta, dict)
+                                        and isinstance(res_meta.get(k), int)
+                                    ),
+                                    None,
+                                )
+                                for blk in collector.blocks(tr_rec):
+                                    if blk.get("type") == "tool_result":
+                                        tid = blk.get("tool_use_id")
+                                        if isinstance(tid, str) and tid in tool_by_id:
+                                            if code is not None:
+                                                tool_by_id[tid]["exit_code"] = code
+                                            elif blk.get("is_error"):
+                                                tool_by_id[tid]["exit_code"] = 1
+                        continue
+                    seen_lines.add(line)
+                    try:
+                        record = json.loads(raw.decode("utf-8").removeprefix("\ufeff"))
+                    except (ValueError, UnicodeError):
+                        raise ReaderError("indexed_record_invalid") from None
+                    if not isinstance(record, dict):
+                        raise ReaderError("indexed_record_invalid")
+                    kind = record.get("type")
+                    text = (
+                        collector.text_blocks(record)
+                        if kind in {"user", "assistant"}
+                        else ""
+                    )
+
+                    for identifier in membership[line]:
+                        turn = selected[identifier]
+                        if identifier in tainted_turns:
+                            continue
+                        if not text_allowed(record, turn, evidence):
+                            omitted["outside_time_or_project"] += 1
+                            continue
+                        rec_ts = collector.event_time(record.get("timestamp"))
+                        rec_ts_iso = collector.utc(rec_ts) if rec_ts is not None else ""
+
+                        # Safe tool outline (Shell-Arg-Ban!) for assistant tool_use & user tool_result
+                        if include_tool_outline and kind == "assistant":
+                            for blk in collector.blocks(record):
+                                if blk.get("type") == "tool_use":
+                                    outline = summarize_tool_call(
+                                        str(blk.get("name") or "unknown"), blk.get("input")
+                                    )
+                                    tid = blk.get("id")
+                                    if isinstance(tid, str):
+                                        tool_by_id[tid] = outline
+                                    candidates.append(
+                                        {
+                                            "turn_id": identifier,
+                                            "session_id": turn["session_id"],
+                                            "agent_id": turn["agent_id"],
+                                            "kind": "tool",
+                                            "role": "tool",
+                                            "timestamp_utc": rec_ts_iso,
+                                            "reference": {
+                                                "file": filename,
+                                                "line": line,
+                                                "uuid": collector.safe_name(record.get("uuid"), ""),
+                                            },
+                                            "tool": outline,
+                                            "is_verified_outcome": False,
+                                        }
+                                    )
+                        elif include_tool_outline and kind == "user":
+                            res_meta = record.get("toolUseResult")
                             code = next(
                                 (
                                     res_meta[k]
@@ -217,7 +307,7 @@ def read_page(
                                 ),
                                 None,
                             )
-                            for blk in collector.blocks(tr_rec):
+                            for blk in collector.blocks(record):
                                 if blk.get("type") == "tool_result":
                                     tid = blk.get("tool_use_id")
                                     if isinstance(tid, str) and tid in tool_by_id:
@@ -225,141 +315,86 @@ def read_page(
                                             tool_by_id[tid]["exit_code"] = code
                                         elif blk.get("is_error"):
                                             tool_by_id[tid]["exit_code"] = 1
-                    continue
-                seen_lines.add(line)
-                try:
-                    record = json.loads(raw.decode("utf-8").removeprefix("\ufeff"))
-                except (ValueError, UnicodeError):
-                    raise ReaderError("indexed_record_invalid") from None
-                if not isinstance(record, dict):
-                    raise ReaderError("indexed_record_invalid")
-                kind = record.get("type")
-                text = (
-                    collector.text_blocks(record)
-                    if kind in {"user", "assistant"}
-                    else ""
-                )
 
-                for identifier in membership[line]:
-                    turn = selected[identifier]
-                    if identifier in tainted_turns:
-                        continue
-                    if not text_allowed(record, turn, evidence):
-                        omitted["outside_time_or_project"] += 1
-                        continue
+                        if not text:
+                            omitted["non_text"] += 1
+                            continue
+                        if kind == "user" and collector.origin(
+                            record, bool(turn["agent_id"])
+                        )[0] not in {
+                            "human",
+                            "agent_prompt",
+                            "scheduled",
+                            "peer",
+                            "unknown",
+                        }:
+                            omitted["non_text"] += 1
+                            continue
 
-                    # Safe tool outline (Shell-Arg-Ban!) for assistant tool_use & user tool_result
-                    if include_tool_outline and kind == "assistant":
-                        for blk in collector.blocks(record):
-                            if blk.get("type") == "tool_use":
-                                outline = summarize_tool_call(
-                                    str(blk.get("name") or "unknown"), blk.get("input")
-                                )
-                                tid = blk.get("id")
-                                if isinstance(tid, str):
-                                    tool_by_id[tid] = outline
-                                candidates.append(
-                                    {
-                                        "turn_id": identifier,
-                                        "session_id": turn["session_id"],
-                                        "agent_id": turn["agent_id"],
-                                        "kind": "tool",
-                                        "role": "tool",
-                                        "timestamp_utc": collector.utc(
-                                            collector.event_time(record["timestamp"])
-                                        ),
-                                        "reference": {
-                                            "file": filename,
-                                            "line": line,
-                                            "uuid": collector.safe_name(record.get("uuid"), ""),
-                                        },
-                                        "tool": outline,
-                                        "is_verified_outcome": False,
-                                    }
-                                )
-                    elif include_tool_outline and kind == "user":
-                        res_meta = record.get("toolUseResult")
-                        code = next(
-                            (
-                                res_meta[k]
-                                for k in ("exit_code", "exitCode", "code")
-                                if isinstance(res_meta, dict)
-                                and isinstance(res_meta.get(k), int)
-                            ),
-                            None,
+                        # Tier-2 single-record suppression ONLY (never wipes whole turn on benign SHA-256!).
+                        clean_text, r_cnt, sup_reason = redact_record_text(text)
+                        redactions_applied += r_cnt
+                        if sup_reason:
+                            records_suppressed += 1
+
+                        candidates.append(
+                            {
+                                "turn_id": identifier,
+                                "session_id": turn["session_id"],
+                                "agent_id": turn["agent_id"],
+                                "kind": kind,
+                                "role": kind,
+                                "timestamp_utc": rec_ts_iso,
+                                "reference": {
+                                    "file": filename,
+                                    "line": line,
+                                    "uuid": collector.safe_name(record.get("uuid"), ""),
+                                },
+                                "text": clean_text,
+                                "suppression_reason": sup_reason,
+                                "is_verified_outcome": False,
+                            }
                         )
-                        for blk in collector.blocks(record):
-                            if blk.get("type") == "tool_result":
-                                tid = blk.get("tool_use_id")
-                                if isinstance(tid, str) and tid in tool_by_id:
-                                    if code is not None:
-                                        tool_by_id[tid]["exit_code"] = code
-                                    elif blk.get("is_error"):
-                                        tool_by_id[tid]["exit_code"] = 1
-
-                    if not text:
-                        omitted["non_text"] += 1
-                        continue
-                    if kind == "user" and collector.origin(
-                        record, bool(turn["agent_id"])
-                    )[0] not in {
-                        "human",
-                        "agent_prompt",
-                        "scheduled",
-                        "peer",
-                        "unknown",
-                    }:
-                        omitted["non_text"] += 1
-                        continue
-
-                    # Tier-2 single-record suppression ONLY (never wipes whole turn on benign SHA-256!).
-                    clean_text, r_cnt, sup_reason = redact_record_text(text)
-                    redactions_applied += r_cnt
-                    if sup_reason:
-                        records_suppressed += 1
-
-                    candidates.append(
-                        {
-                            "turn_id": identifier,
-                            "session_id": turn["session_id"],
-                            "agent_id": turn["agent_id"],
-                            "kind": kind,
-                            "role": kind,
-                            "timestamp_utc": collector.utc(
-                                collector.event_time(record["timestamp"])
-                            ),
-                            "reference": {
-                                "file": filename,
-                                "line": line,
-                                "uuid": collector.safe_name(record.get("uuid"), ""),
-                            },
-                            "text": clean_text,
-                            "suppression_reason": sup_reason,
-                            "is_verified_outcome": False,
-                        }
-                    )
-            if digest is not None and digest.hexdigest() != entry["sha256_read_bytes"]:
-                raise ReaderError("source_changed_recollect_evidence")
-            if seen_lines != membership.keys():
-                raise ReaderError("reader_index_outside_source")
-            file_size = source.stat().st_size
-            if is_zst_path(source):
-                if entry.get("initial_size") is not None and file_size != entry["initial_size"]:
+                if digest is not None and digest.hexdigest() != entry["sha256_read_bytes"]:
                     raise ReaderError("source_changed_recollect_evidence")
-                appended_bytes = 0
-            else:
-                if file_size < entry["bytes_read"]:
-                    raise ReaderError("source_truncated_recollect_evidence")
-                appended_bytes = max(0, file_size - entry["bytes_read"])
-        verified.append(
-            {
-                "file": filename,
-                "verification_mode": "full_prefix_sha256" if full_hash else "bounded_span_extent",
-                "sha256_read_bytes": digest.hexdigest() if digest is not None else entry["sha256_read_bytes"],
-                "bytes_read": entry["bytes_read"],
-                "appended_bytes_ignored": appended_bytes,
-            }
-        )
+                if seen_lines != membership.keys():
+                    raise ReaderError("reader_index_outside_source")
+                file_size = source.stat().st_size
+                if is_zst_path(source):
+                    if entry.get("initial_size") is not None and file_size != entry["initial_size"]:
+                        raise ReaderError("source_changed_recollect_evidence")
+                    appended_bytes = 0
+                else:
+                    if file_size < entry["bytes_read"]:
+                        raise ReaderError("source_truncated_recollect_evidence")
+                    appended_bytes = max(0, file_size - entry["bytes_read"])
+        except ArchiveCorruptError:
+            raise ReaderError("archive_corrupt") from None
+
+        if full_hash:
+            assert digest is not None
+            verified.append(
+                {
+                    "file": filename,
+                    "verification_mode": "full_prefix_sha256",
+                    "sha256_read_bytes": digest.hexdigest(),
+                    "bytes_read": entry["bytes_read"],
+                    "appended_bytes_ignored": appended_bytes,
+                }
+            )
+        else:
+            assert span_digest is not None
+            verified.append(
+                {
+                    "file": filename,
+                    "verification_mode": "bounded_span_extent",
+                    "sha256_read_bytes": None,
+                    "sha256_span_bytes": span_digest.hexdigest(),
+                    "span_bytes_read": span_bytes_read,
+                    "bytes_read": entry["bytes_read"],
+                    "appended_bytes_ignored": appended_bytes,
+                }
+            )
 
     if lowered_terms:
         candidates = [
@@ -423,7 +458,11 @@ def read_page(
             "redactions": redactions_applied,
             "records_suppressed": records_suppressed,
         },
-        "integrity": "verified_captured_prefix",
+        "integrity": (
+            "verified_captured_prefix"
+            if all(v["verification_mode"] == "full_prefix_sha256" for v in verified)
+            else "unverified_prefix_bounded_span"
+        ),
         "verified_sources": verified,
         "pagination": build_pagination(total_records=total, offset=offset, limit=limit),
         "page": {

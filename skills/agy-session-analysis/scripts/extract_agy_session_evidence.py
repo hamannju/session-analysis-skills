@@ -23,9 +23,12 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -36,21 +39,29 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from _common import (  # noqa: E402
+    ArchiveCorruptError,
     SidecarIndexCache,
-    agy_archive_contains_any_ascii_term,
     bounded_map,
     build_pagination,
     build_summary_lines,
+    compile_match_predicate,
     compute_bundle_sha256,
     discover_agy_archives,
     emit_cli_output,
     file_contains_any_ascii_term,
     format_iso_utc,
+    format_locate_text,
+    format_read_records_text,
+    is_blocked_file_path,
+    is_blocked_or_sentinel_path,
     is_blocked_store_path,
     is_null_byte_corrupted,
     loads_json,
+    normalize_record_kind,
+    open_binary_maybe_zst,
     open_sqlite_readonly,
     parse_iso_timestamp,
+    parse_kinds_filter,
     read_agy_archive_front,
     redact_record_text,
     redact_text,
@@ -58,9 +69,11 @@ from _common import (  # noqa: E402
     resolve_strict_local_datetime,
     resolve_timezone,
     sanitize_display_path,
+    sanitize_title,
     should_suppress_record,
     summarize_tool_call,
 )
+from _common.archive import _prepare_ascii_prefilter_needles
 
 COLLECTOR_NAME = "agy-session-analysis"
 COLLECTOR_VERSION = "2.1.0"
@@ -78,7 +91,276 @@ VALID_SOURCES = (
     "git",
 )
 
+ALLOWED_ARTIFACT_SUFFIXES = frozenset(
+    {".md", ".txt", ".json", ".csv", ".html", ".yaml", ".yml", ".log"}
+)
+DEFAULT_ARTIFACT_MAX_CHARS = 32000
+_MAX_ARTIFACT_RAW_BYTES = 10 * 1024 * 1024
+
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_DISCLOSURE_LINE_RE = re.compile(
+    r"(?i)\b(?:passwort|password|kennwort|zugangsdaten|passphrase|"
+    r"device[\s_-]?code|einmalpasswort|recovery[\s_-]?key)\s+"
+    r"(?:ist|lautet|war|sind|is|was)\b[^\r\n]*"
+)
+_CONVERT_SECURE_LINE_RE = re.compile(r"(?i)[^\r\n]*\bConvertTo-SecureString\b[^\r\n]*")
+_ENV_ASSIGN_LINE_RE = re.compile(
+    r"(?im)^(\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]{0,96}\s*=\s*)[^\r\n]+"
+)
+
+
+def _bytes_contain_any_ascii_term(
+    blobs: Sequence[bytes | None],
+    terms: Sequence[str],
+) -> bool:
+    """In-memory lossless ASCII byte prefilter across one or more buffers."""
+    needles = _prepare_ascii_prefilter_needles(terms)
+    if needles is None:
+        return True
+    for blob in blobs:
+        if not blob:
+            continue
+        hay = blob.lower()
+        if b"\\u" in hay:
+            return True
+        if any(needle in hay for needle in needles):
+            return True
+    return False
+
+
+def _redact_for_locate_search(text: str) -> tuple[str, bool]:
+    """Return `(safe_searchable_text, tier2_suppressed)` for consistent locate matching.
+
+    Tier-1 secrets are always masked so secret values never match search terms.
+    When a record triggers Tier-2 suppression, sensitive disclosure clauses,
+    `ConvertTo-SecureString` lines, and pasted `.env` values are scrubbed while
+    preserving surrounding benign prose so benign terms in the same record stay
+    discoverable consistently across cold and warm (cache-fallback) scans.
+    """
+    if not text:
+        return "", False
+    suppressed, reason = should_suppress_record(text)
+    safe, _ = redact_text(text)
+    if not suppressed:
+        return safe, False
+    safe = _DISCLOSURE_LINE_RE.sub("[REDACTED:DISCLOSURE]", safe)
+    safe = _CONVERT_SECURE_LINE_RE.sub("[REDACTED:SECURE_STRING]", safe)
+    if reason == "pasted_env_block":
+        safe = _ENV_ASSIGN_LINE_RE.sub(r"\1[REDACTED:SECRET]", safe)
+    return safe, True
+
+
+def _canonical_record_kind(raw_kind: str) -> str:
+    low = (raw_kind or "").strip().lower()
+    if low == "swarm_post":
+        return "swarm"
+    return normalize_record_kind(low)
+
+
+def _norm_tar_member_name(name: str) -> str:
+    clean = name.replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.lstrip("/")
+
+
+def _validate_artifact_name(raw_name: str) -> str:
+    """Strictly validate a brain artifact relative name against traversal, dotfiles, and binary/blocked files."""
+    if not raw_name or not raw_name.strip():
+        raise ValueError("Invalid --read-artifact name: must be non-empty")
+    if "\x00" in raw_name or "\\" in raw_name:
+        raise ValueError(f"Invalid --read-artifact name (forbidden separator/NUL): {raw_name!r}")
+    if raw_name.startswith("/") or raw_name.endswith("/"):
+        raise ValueError(f"Invalid --read-artifact name (absolute or trailing slash): {raw_name!r}")
+    parts = raw_name.split("/")
+    if not parts or ":" in parts[0]:
+        raise ValueError(f"Invalid --read-artifact name: {raw_name!r}")
+    for part in parts:
+        if not part or part in {".", ".."} or part.startswith("."):
+            raise ValueError(f"Invalid --read-artifact name (traversal or hidden segment): {raw_name!r}")
+    norm = "/".join(parts)
+    suffix = Path(norm).suffix.lower()
+    if suffix not in ALLOWED_ARTIFACT_SUFFIXES:
+        allowed = ", ".join(sorted(ALLOWED_ARTIFACT_SUFFIXES))
+        raise ValueError(
+            f"Unsupported --read-artifact suffix '{suffix or '(none)'}' for '{norm}'. Allowed: {allowed}"
+        )
+    if is_blocked_file_path(norm):
+        raise ValueError(f"Artifact '{norm}' is blocked by Layer-0 privacy policy")
+    return norm
+
+
+def _excerpt_around_match(
+    clean: str,
+    terms: Sequence[str],
+    max_chars: int,
+    *,
+    use_regex: bool = False,
+) -> tuple[str, bool]:
+    """Truncate `clean` to `max_chars`, centering an excerpt around the first match when needed."""
+    if len(clean) <= max_chars:
+        return clean, False
+    best_pos = -1
+    best_len = 0
+    for term in terms:
+        if not term:
+            continue
+        if use_regex:
+            try:
+                m = re.search(term, clean, re.IGNORECASE)
+            except re.error:
+                m = None
+        else:
+            m = re.search(re.escape(term), clean, re.IGNORECASE)
+        if m is not None:
+            idx = m.start()
+            mlen = max(1, m.end() - m.start())
+        elif not use_regex:
+            idx = clean.casefold().find(term.casefold())
+            mlen = len(term)
+        else:
+            idx = -1
+            mlen = 0
+        if idx != -1 and (best_pos == -1 or idx < best_pos):
+            best_pos = min(idx, len(clean) - 1)
+            best_len = mlen
+    if best_pos == -1 or best_pos + best_len <= max_chars:
+        return clean[:max_chars], True
+
+    lead_budget = max(0, (max_chars - best_len) // 3)
+    start = max(0, best_pos - lead_budget)
+    has_prefix = start > 0
+    avail = max(1, max_chars - (1 if has_prefix else 0))
+    end = min(len(clean), start + avail)
+    has_suffix = end < len(clean)
+    if has_suffix and avail > 1:
+        end -= 1
+    if not has_suffix and has_prefix:
+        start = max(0, end - avail)
+        has_prefix = start > 0
+        if not has_prefix:
+            end = min(len(clean), max_chars)
+    prefix = "…" if has_prefix else ""
+    suffix = "…" if has_suffix else ""
+    return f"{prefix}{clean[start:end]}{suffix}", True
+
+
+def _summarize_raw_tool_call(tc: dict[str, Any]) -> dict[str, Any]:
+    tname = str(
+        tc.get("name")
+        or tc.get("tool")
+        or (tc.get("function") or {}).get("name")
+        or "unknown"
+    )
+    raw_args = tc.get("arguments") or tc.get("input") or tc.get("args")
+    tool_input: Any = raw_args
+    if isinstance(raw_args, str):
+        try:
+            tool_input = loads_json(raw_args)
+        except (ValueError, UnicodeError):
+            tool_input = raw_args
+    return summarize_tool_call(tname, tool_input)
+
+
+def _resolve_excluded_ids(
+    raw_excludes: set[str],
+    summary_rows: list[dict[str, Any]],
+    extra_cids: set[str] | None = None,
+) -> set[str]:
+    """Expand excluded IDs via unambiguous prefix resolution and transitive subagent descendants."""
+    cleaned = {ex.strip() for ex in raw_excludes if ex and ex.strip()}
+    if not cleaned:
+        return set()
+    known_cids = {str(r["conversation_id"]) for r in summary_rows if r.get("conversation_id")}
+    if extra_cids:
+        known_cids.update(extra_cids)
+    excluded = set(cleaned)
+    for ex in cleaned:
+        if ex in known_cids:
+            continue
+        pref = [cid for cid in known_cids if cid.startswith(ex)]
+        if len(pref) == 1:
+            excluded.add(pref[0])
+    changed = True
+    while changed:
+        changed = False
+        for row in summary_rows:
+            parent_id = (row.get("parent_conversation_id") or "").strip()
+            cid = str(row.get("conversation_id") or "")
+            if parent_id in excluded and cid and cid not in excluded:
+                excluded.add(cid)
+                changed = True
+    return excluded
+
+
+def _build_read_next_command(
+    cid: str,
+    *,
+    pagination: dict[str, Any],
+    used_offset: bool,
+    match_terms: Sequence[str] = (),
+    use_regex: bool = False,
+    kinds_filter: frozenset[str] | None = None,
+    include_tool_outline: bool = True,
+    output_format: str = "json",
+    agy_home_arg: str | None = None,
+    home_arg: str | None = None,
+    archive_dir_arg: str | None = None,
+    no_archive: bool = False,
+) -> str:
+    parts = [
+        f'uv run --no-project --with tzdata -- python "{SCRIPT_PATH}"',
+        "--mode read",
+        f"--session-id {shlex.quote(cid)}",
+    ]
+    if used_offset:
+        parts.append(f"--offset {pagination['next_offset']} --limit {pagination['limit']}")
+    else:
+        parts.append(f"--page {pagination['page'] + 1} --page-size {pagination['page_size']}")
+    for term in match_terms:
+        if term and term.strip():
+            parts.append(f"--match {shlex.quote(term)}")
+    if use_regex:
+        parts.append("--regex")
+    if kinds_filter:
+        parts.append(f"--kinds {','.join(sorted(kinds_filter))}")
+    if not include_tool_outline:
+        parts.append("--text-only")
+    if output_format and output_format != "json":
+        parts.append(f"--format {shlex.quote(output_format)}")
+    if agy_home_arg:
+        parts.append(f"--agy-home {shlex.quote(agy_home_arg)}")
+    if home_arg:
+        parts.append(f"--home {shlex.quote(home_arg)}")
+    if archive_dir_arg:
+        parts.append(f"--archive-dir {shlex.quote(archive_dir_arg)}")
+    if no_archive:
+        parts.append("--no-archive")
+    return " ".join(parts)
+
+
+def _build_followup_read_command(
+    cid: str,
+    *,
+    agy_home_arg: str | None = None,
+    home_arg: str | None = None,
+    archive_dir_arg: str | None = None,
+    no_archive: bool = False,
+) -> str:
+    parts = [
+        f'uv run --no-project --with tzdata -- python "{SCRIPT_PATH}"',
+        "--mode read",
+        f"--session-id {shlex.quote(cid)}",
+    ]
+    if agy_home_arg:
+        parts.append(f"--agy-home {shlex.quote(agy_home_arg)}")
+    if home_arg:
+        parts.append(f"--home {shlex.quote(home_arg)}")
+    if archive_dir_arg:
+        parts.append(f"--archive-dir {shlex.quote(archive_dir_arg)}")
+    if no_archive:
+        parts.append("--no-archive")
+    return " ".join(parts)
 
 
 def script_sha256() -> str:
@@ -135,9 +417,15 @@ def path_is_under(candidate: str, root: str) -> bool:
     return c == r or c.startswith(r + "/")
 
 
-def open_ro_summaries(db_path: Path) -> tuple[list[dict[str, Any]], str, list[str]]:
+def open_ro_summaries(
+    db_path: Path,
+    *,
+    stop_at: Path | None = None,
+) -> tuple[list[dict[str, Any]], str, list[str]]:
     if not db_path.is_file():
         return [], "unavailable", ["conversation_summaries.db missing"]
+    if is_blocked_or_sentinel_path(db_path, stop_at=stop_at):
+        return [], "unavailable", ["conversation_summaries_blocked"]
     conn, snap_dir, warns = open_sqlite_readonly(db_path, timeout=5.0)
     warn_msgs = [str(w.get("message") or w.get("code")) for w in warns]
     if conn is None:
@@ -171,14 +459,26 @@ def read_history(
     max_bytes: int | None,
     *,
     need_hash: bool = True,
+    stop_at: Path | None = None,
 ) -> tuple[set[str], list[dict[str, Any]], dict[str, Any], str, list[str]]:
     all_conv_ids: set[str] = set()
     in_range_entries: list[dict[str, Any]] = []
     warnings: list[str] = []
     if not hist_path.is_file():
         return all_conv_ids, in_range_entries, {}, "unavailable", ["history.jsonl missing"]
+    if is_blocked_or_sentinel_path(hist_path, stop_at=stop_at):
+        return all_conv_ids, in_range_entries, {}, "unavailable", ["history_blocked"]
 
-    raw = hist_path.read_bytes()
+    try:
+        raw = hist_path.read_bytes()
+    except OSError as exc:
+        return (
+            all_conv_ids,
+            in_range_entries,
+            {},
+            "partial",
+            [f"history_read_error:{type(exc).__name__}"],
+        )
     if max_bytes is not None and len(raw) > max_bytes:
         raw = raw[:max_bytes]
     manifest = {
@@ -254,6 +554,15 @@ def _extract_tool_touched_paths(tc: dict[str, Any]) -> list[str]:
     return paths
 
 
+def _extract_safe_touched_paths(tc: dict[str, Any]) -> list[str]:
+    safe_paths: list[str] = []
+    for raw_p in _extract_tool_touched_paths(tc):
+        if is_blocked_file_path(raw_p) or is_blocked_store_path(raw_p):
+            continue
+        safe_paths.append(sanitize_display_path(raw_p))
+    return safe_paths
+
+
 def parse_transcript(
     tpath: Path,
     start_utc: datetime.datetime,
@@ -265,6 +574,7 @@ def parse_transcript(
     need_hash: bool = True,
     cache_out: dict[str, Any] | None = None,
     raw_bytes: bytes | None = None,
+    project_root_str: str | None = None,
 ) -> dict[str, Any]:
     """Stream an AGY `transcript.jsonl` line-by-line (supports raw file or archived bytes)."""
     digest = hashlib.sha256() if need_hash else None
@@ -276,6 +586,7 @@ def parse_transcript(
     tool_counts: collections.Counter[str] = collections.Counter()
     models: collections.Counter[str] = collections.Counter()
     touched_paths: set[str] = set()
+    touches_project_root = False
     prompts: list[dict[str, Any]] = []
     latest_assistant: dict[str, Any] | None = None
     timestamps: list[datetime.datetime] = []
@@ -283,11 +594,12 @@ def parse_transcript(
     malformed = 0
     match_hits = 0
     first_prompt_raw = ""
-    lowered_terms = [t.lower() for t in match_terms]
+    lowered_terms = [t.casefold() for t in match_terms if t and t.strip()]
     all_min_dt: datetime.datetime | None = None
     all_max_dt: datetime.datetime | None = None
     collect_cache = cache_out is not None
     cache_search_parts: list[str] = []
+    had_tier2_suppressed = False
 
     stream_ctx: Any = io.BytesIO(raw_bytes) if raw_bytes is not None else tpath.open("rb")
     with stream_ctx as fh:
@@ -328,6 +640,7 @@ def parse_transcript(
                     "total_tool_calls": 0,
                     "models_used": {},
                     "touched_paths": [],
+                    "touches_project_root": False,
                     "event_time_min": None,
                     "event_time_max": None,
                     "event_timestamps": [],
@@ -337,6 +650,7 @@ def parse_transcript(
                     "first_prompt_preview": "",
                     "first_prompt_suppressed": False,
                     "match_hits": 0,
+                    "had_tier2_suppressed": False,
                     "reader_records": {"file": sanitize_display_path(str(tpath)), "line_ranges": []},
                 }
             if not line.strip():
@@ -372,8 +686,13 @@ def parse_transcript(
                     timestamps.append(dt)
                     in_range_lines.append(lineno)
                     preview, suppressed = redact_preview(content, max_len=300)
-                    if lowered_terms and not suppressed:
-                        low = content.lower()
+                    if suppressed:
+                        had_tier2_suppressed = True
+                    if lowered_terms:
+                        safe_hay, was_t2 = _redact_for_locate_search(content)
+                        if was_t2:
+                            had_tier2_suppressed = True
+                        low = safe_hay.casefold()
                         if any(t in low for t in lowered_terms):
                             match_hits += 1
                     if extract_full_prompts and len(prompts) < 60:
@@ -391,8 +710,14 @@ def parse_transcript(
                 tcalls = obj.get("tool_calls") or []
                 for tc in tcalls:
                     if isinstance(tc, dict):
-                        for tp in _extract_tool_touched_paths(tc):
+                        for tp in _extract_safe_touched_paths(tc):
                             touched_paths.add(tp)
+                            if (
+                                not touches_project_root
+                                and project_root_str
+                                and path_is_under(tp, project_root_str)
+                            ):
+                                touches_project_root = True
                 content = str(obj.get("content") or "")
                 if collect_cache and content.strip():
                     cache_search_parts.append(content.strip())
@@ -414,8 +739,13 @@ def parse_transcript(
                         timestamps.append(dt)
                         in_range_lines.append(lineno)
                         preview, suppressed = redact_preview(content, max_len=360)
-                        if lowered_terms and not suppressed:
-                            low = content.lower()
+                        if suppressed:
+                            had_tier2_suppressed = True
+                        if lowered_terms:
+                            safe_hay, was_t2 = _redact_for_locate_search(content)
+                            if was_t2:
+                                had_tier2_suppressed = True
+                            low = safe_hay.casefold()
                             if any(t in low for t in lowered_terms):
                                 match_hits += 1
                         latest_assistant = {
@@ -438,8 +768,14 @@ def parse_transcript(
                     timestamps.append(dt)
                     in_range_lines.append(lineno)
                     eprev, esup = redact_preview(err_txt, max_len=240)
-                    if lowered_terms and not esup and any(t in err_txt.lower() for t in lowered_terms):
-                        match_hits += 1
+                    if esup:
+                        had_tier2_suppressed = True
+                    if lowered_terms:
+                        safe_hay, was_t2 = _redact_for_locate_search(err_txt)
+                        if was_t2:
+                            had_tier2_suppressed = True
+                        if any(t in safe_hay.casefold() for t in lowered_terms):
+                            match_hits += 1
                     if len(error_previews) < 10:
                         error_previews.append(
                             {
@@ -457,12 +793,14 @@ def parse_transcript(
         else:
             ranges[-1][1] = ln
 
+    sorted_touched = sorted(touched_paths)
     first_preview, first_suppressed = redact_preview(first_prompt_raw, max_len=200)
     if collect_cache and cache_out is not None:
         cache_out["min_ts_utc"] = format_iso_utc(all_min_dt) if all_min_dt else ""
         cache_out["max_ts_utc"] = format_iso_utc(all_max_dt) if all_max_dt else ""
-        cache_out["meta"] = {"touched_paths": sorted(touched_paths)[:100]}
-        cache_out["search_parts"] = cache_search_parts + sorted(touched_paths)[:100]
+        cache_out["meta"] = {"touched_paths": sorted_touched}
+        cache_out["search_parts"] = cache_search_parts + sorted_touched
+        cache_out["search_truncated"] = had_tier2_suppressed
     return {
         "read_bytes": read_bytes,
         "sha256_read_bytes": digest.hexdigest() if digest is not None else "",
@@ -475,7 +813,8 @@ def parse_transcript(
         "tool_call_counts": dict(tool_counts.most_common(25)),
         "total_tool_calls": sum(tool_counts.values()),
         "models_used": dict(models.most_common(10)),
-        "touched_paths": sorted(touched_paths)[:100],
+        "touched_paths": sorted_touched,
+        "touches_project_root": touches_project_root,
         "event_time_min": min(timestamps).isoformat() if timestamps else None,
         "event_time_max": max(timestamps).isoformat() if timestamps else None,
         "event_timestamps": timestamps,
@@ -485,7 +824,62 @@ def parse_transcript(
         "first_prompt_preview": first_preview,
         "first_prompt_suppressed": first_suppressed,
         "match_hits": match_hits,
+        "had_tier2_suppressed": had_tier2_suppressed,
         "reader_records": {"file": sanitize_display_path(str(tpath)), "line_ranges": ranges},
+    }
+
+
+def _scan_swarm_board_bytes(
+    board_bytes: bytes | None,
+    match_terms: Sequence[str],
+    start_utc: datetime.datetime | None = None,
+    end_utc: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Scan swarm `board.jsonl` bytes for locate matches, cache search parts, and timestamps."""
+    lowered_terms = [t.casefold() for t in match_terms if t and t.strip()]
+    match_hits = 0
+    search_parts: list[str] = []
+    had_suppressed = False
+    timestamps: list[datetime.datetime] = []
+    if not board_bytes:
+        return {
+            "match_hits": 0,
+            "search_parts": [],
+            "had_suppressed": False,
+            "timestamps": [],
+        }
+    for line in board_bytes.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = loads_json(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        body = str(obj.get("body") or obj.get("message") or obj.get("content") or "").strip()
+        if not body:
+            continue
+        search_parts.append(body)
+        dt = parse_iso_utc(obj.get("timestamp") or obj.get("created_at"))
+        in_window = (
+            dt is None
+            or start_utc is None
+            or end_utc is None
+            or (start_utc <= dt < end_utc)
+        )
+        if dt is not None and start_utc is not None and end_utc is not None and (start_utc <= dt < end_utc):
+            timestamps.append(dt)
+        safe_hay, was_t2 = _redact_for_locate_search(body)
+        if was_t2:
+            had_suppressed = True
+        if lowered_terms and in_window and any(t in safe_hay.casefold() for t in lowered_terms):
+            match_hits += 1
+    return {
+        "match_hits": match_hits,
+        "search_parts": search_parts,
+        "had_suppressed": had_suppressed,
+        "timestamps": timestamps,
     }
 
 
@@ -532,72 +926,64 @@ def _inspect_swarm_bytes(
     }
 
 
-def inspect_swarm_dir(brain_dir: Path) -> dict[str, Any] | None:
-    """Inspect `.system_generated/swarm/` (`board.jsonl`, `roster.json`) if present."""
+def inspect_swarm_dir(brain_dir: Path, *, stop_at: Path | None = None) -> dict[str, Any] | None:
+    """Inspect `.system_generated/swarm/` (`board.jsonl`, `roster.json`) if present and allowed."""
     swarm_dir = brain_dir / ".system_generated" / "swarm"
     if not swarm_dir.is_dir():
         return None
+    if is_blocked_or_sentinel_path(swarm_dir, stop_at=stop_at):
+        return None
     board_path = swarm_dir / "board.jsonl"
     roster_path = swarm_dir / "roster.json"
-    posts = 0
-    authors: set[str] = set()
-    if board_path.is_file():
+    board_bytes: bytes | None = None
+    roster_bytes: bytes | None = None
+    if board_path.is_file() and not is_blocked_or_sentinel_path(board_path, stop_at=stop_at):
         try:
-            for line in board_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    posts += 1
-                    author = obj.get("author") or obj.get("sender") or obj.get("from")
-                    if isinstance(author, str) and author:
-                        authors.add(author)
+            board_bytes = board_path.read_bytes()
         except OSError:
-            pass
-    roster_members: list[str] = []
-    if roster_path.is_file():
+            board_bytes = None
+    if roster_path.is_file() and not is_blocked_or_sentinel_path(roster_path, stop_at=stop_at):
         try:
-            rdata = json.loads(roster_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(rdata, dict):
-                members = rdata.get("members") or rdata.get("workers") or []
-                if isinstance(members, list):
-                    roster_members = [
-                        str(m.get("name") if isinstance(m, dict) else m) for m in members
-                    ]
-        except (OSError, json.JSONDecodeError):
-            pass
-    return {
-        "has_swarm": True,
-        "board_file": sanitize_display_path(str(board_path)) if board_path.is_file() else None,
-        "board_posts": posts,
-        "board_authors": sorted(authors),
-        "roster_members": sorted(set(roster_members)),
-    }
+            roster_bytes = roster_path.read_bytes()
+        except OSError:
+            roster_bytes = None
+    if board_bytes is None and roster_bytes is None:
+        return None
+    return _inspect_swarm_bytes(
+        board_bytes,
+        roster_bytes,
+        sanitize_display_path(str(board_path)) if board_bytes is not None else None,
+    )
 
 
-def list_brain_artifacts(brain_dir: Path) -> list[dict[str, Any]]:
-    if not brain_dir.is_dir():
+def list_brain_artifacts(brain_dir: Path, *, stop_at: Path | None = None) -> list[dict[str, Any]]:
+    if not brain_dir.is_dir() or is_blocked_or_sentinel_path(brain_dir, stop_at=stop_at):
         return []
     out: list[dict[str, Any]] = []
-    for p in sorted(brain_dir.iterdir()):
-        if (
-            p.is_file()
-            and p.suffix.lower() in {".md", ".json", ".html", ".csv", ".txt"}
-            and not p.name.startswith(".")
-        ):
-            st = p.stat()
-            out.append(
-                {
-                    "name": p.name,
-                    "bytes": st.st_size,
-                    "mtime_utc": datetime.datetime.fromtimestamp(
-                        st.st_mtime, tz=datetime.timezone.utc
-                    ).isoformat(),
-                }
-            )
+    try:
+        entries = sorted(brain_dir.iterdir())
+    except OSError:
+        return []
+    for p in entries:
+        try:
+            if (
+                p.is_file()
+                and p.suffix.lower() in {".md", ".json", ".html", ".csv", ".txt"}
+                and not p.name.startswith(".")
+                and not is_blocked_or_sentinel_path(p, stop_at=stop_at)
+            ):
+                st = p.stat()
+                out.append(
+                    {
+                        "name": p.name,
+                        "bytes": st.st_size,
+                        "mtime_utc": datetime.datetime.fromtimestamp(
+                            st.st_mtime, tz=datetime.timezone.utc
+                        ).isoformat(),
+                    }
+                )
+        except OSError:
+            continue
     return out[:40]
 
 
@@ -692,21 +1078,24 @@ def collect_git_activity(
     return entries, "ok"
 
 
-def read_agy_session(
+def _resolve_read_session_context(
     agy_home: Path,
     session_id_prefix: str,
     *,
-    include_tool_outline: bool,
-    match_terms: list[str],
-    page: int,
-    page_size: int,
-    max_chars_per_record: int,
-    offset: int | None = None,
     archived_convs: dict[str, Path] | None = None,
-) -> dict[str, Any]:
-    """Unified `--mode read` over `transcript.jsonl` + optional `swarm/board.jsonl` (live or archived)."""
+    excluded_session_ids: Sequence[str] = (),
+    project_root: Path | None = None,
+    enforce_project_scope: bool = False,
+    archive_root: Path | None = None,
+) -> tuple[str, dict[str, Any], Path, Path, Path | None, bool, str]:
+    """Resolve session prefix and enforce Layer-0/sentinel, exclusion, and project-scope pre-checks."""
+    if is_blocked_or_sentinel_path(agy_home):
+        raise ValueError(f"agy_home blocked by Layer-0/sentinel policy: {agy_home}")
+
     arch_map = archived_convs or {}
-    summary_rows, _, _ = open_ro_summaries(agy_home / "conversation_summaries.db")
+    summary_rows, _, _ = open_ro_summaries(
+        agy_home / "conversation_summaries.db", stop_at=agy_home
+    )
     matches = [
         r["conversation_id"]
         for r in summary_rows
@@ -714,7 +1103,7 @@ def read_agy_session(
     ]
     if not matches:
         brain_root = agy_home / "brain"
-        if brain_root.is_dir():
+        if brain_root.is_dir() and not is_blocked_or_sentinel_path(brain_root, stop_at=agy_home):
             matches = [
                 p.name
                 for p in sorted(brain_root.iterdir())
@@ -727,10 +1116,299 @@ def read_agy_session(
             f"Ambiguous or missing session prefix '{session_id_prefix}' (matches={len(matches)})"
         )
     cid = matches[0]
+
+    # Enforce --exclude-session-id (including transitive subagent descendants).
+    if excluded_session_ids:
+        resolved_excluded = _resolve_excluded_ids(
+            set(excluded_session_ids), summary_rows, extra_cids=set(arch_map.keys()) | {cid}
+        )
+        if cid in resolved_excluded:
+            raise ValueError(f"Session '{cid}' is excluded by --exclude-session-id")
+
     row_meta = next((r for r in summary_rows if r["conversation_id"] == cid), {})
     brain_dir = agy_home / "brain" / cid
     tpath = brain_dir / ".system_generated" / "logs" / "transcript.jsonl"
     arch_path = arch_map.get(cid)
+
+    # Enforce Layer-0 firewall & `.no-cloud-analysis` sentinel on brain dir, transcript, and archive!
+    if is_blocked_or_sentinel_path(brain_dir, stop_at=agy_home):
+        raise ValueError(f"Session '{cid}' is blocked by Layer-0/sentinel policy")
+    if (tpath.exists() or tpath.is_symlink()) and is_blocked_or_sentinel_path(tpath, stop_at=agy_home):
+        raise ValueError(f"Transcript for session '{cid}' is blocked by Layer-0/sentinel policy")
+    if arch_path is not None and is_blocked_or_sentinel_path(arch_path, stop_at=archive_root):
+        raise ValueError(f"Archive for session '{cid}' is blocked by Layer-0/sentinel policy")
+
+    # Project scope pre-check from workspace_uris (may defer to transcript touched_paths if ancestor/missing).
+    need_transcript_scope_check = False
+    pstr = str(project_root) if project_root is not None else ""
+    if enforce_project_scope and pstr:
+        try:
+            raw_uris = json.loads(row_meta.get("workspace_uris") or "[]")
+        except (ValueError, TypeError):
+            raw_uris = []
+        wps = [sanitize_display_path(uri_to_path(u)) for u in raw_uris if isinstance(u, str)]
+        if wps:
+            direct_hit = any(path_is_under(wp, pstr) for wp in wps)
+            ancestor_hit = any(path_is_under(pstr, wp) for wp in wps)
+            if not direct_hit:
+                if ancestor_hit:
+                    need_transcript_scope_check = True
+                else:
+                    raise ValueError(f"Session '{cid}' is outside project scope '{pstr}'")
+        else:
+            need_transcript_scope_check = True
+
+    return cid, row_meta, brain_dir, tpath, arch_path, need_transcript_scope_check, pstr
+
+
+def _transcript_touches_project_root(
+    tpath: Path,
+    arch_path: Path | None,
+    cid: str,
+    pstr: str,
+) -> bool:
+    """Return True if transcript tool calls touch any safe path under `pstr`."""
+    stream_ctx: Any = None
+    if tpath.is_file():
+        stream_ctx = tpath.open("rb")
+    elif arch_path is not None:
+        front = read_agy_archive_front(arch_path, cid, need_transcript=True, need_swarm=False)
+        if front.transcript_bytes is not None:
+            stream_ctx = io.BytesIO(front.transcript_bytes)
+    if stream_ctx is None:
+        return False
+    with stream_ctx as fh:
+        for lineno, line in enumerate(fh, 1):
+            if lineno == 1 and is_null_byte_corrupted(line):
+                return False
+            if not line.strip():
+                continue
+            try:
+                obj = loads_json(line)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
+                continue
+            for tc in obj.get("tool_calls") or []:
+                if isinstance(tc, dict) and any(
+                    path_is_under(tp, pstr) for tp in _extract_safe_touched_paths(tc)
+                ):
+                    return True
+    return False
+
+
+def read_agy_artifact(
+    agy_home: Path,
+    session_id_prefix: str,
+    artifact_name: str,
+    *,
+    max_chars: int = DEFAULT_ARTIFACT_MAX_CHARS,
+    archived_convs: dict[str, Path] | None = None,
+    excluded_session_ids: Sequence[str] = (),
+    project_root: Path | None = None,
+    enforce_project_scope: bool = False,
+    archive_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read a named brain artifact from live `brain/<cid>/<name>` or archived `.tar.zst`."""
+    if max_chars <= 0:
+        raise ValueError("--max-chars must be a positive integer")
+    norm_name = _validate_artifact_name(artifact_name)
+    cid, row_meta, brain_dir, tpath, arch_path, need_transcript_scope_check, pstr = (
+        _resolve_read_session_context(
+            agy_home,
+            session_id_prefix,
+            archived_convs=archived_convs,
+            excluded_session_ids=excluded_session_ids,
+            project_root=project_root,
+            enforce_project_scope=enforce_project_scope,
+            archive_root=archive_root,
+        )
+    )
+
+    if (
+        enforce_project_scope
+        and need_transcript_scope_check
+        and not _transcript_touches_project_root(tpath, arch_path, cid, pstr)
+    ):
+        raise ValueError(f"Session '{cid}' is outside project scope '{pstr}'")
+
+    raw_bytes: bytes | None = None
+    raw_size = 0
+    raw_capped = False
+    storage_kind = "live"
+    display_source = ""
+
+    live_candidate = brain_dir / norm_name
+    if live_candidate.exists() or live_candidate.is_symlink():
+        try:
+            brain_root_resolved = brain_dir.resolve(strict=True)
+            artifact_resolved = live_candidate.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"Artifact '{norm_name}' cannot be resolved: {exc}") from exc
+        if not artifact_resolved.is_relative_to(brain_root_resolved):
+            raise ValueError(
+                f"Artifact '{norm_name}' escapes brain directory via symlink"
+            )
+        if not artifact_resolved.is_file():
+            raise ValueError(f"Artifact '{norm_name}' is not a regular file")
+        if artifact_resolved.suffix.lower() not in ALLOWED_ARTIFACT_SUFFIXES:
+            raise ValueError(
+                f"Resolved artifact target '{artifact_resolved.name}' has disallowed suffix"
+            )
+        if is_blocked_or_sentinel_path(live_candidate, stop_at=agy_home) or is_blocked_or_sentinel_path(
+            artifact_resolved, stop_at=agy_home
+        ):
+            raise ValueError(f"Artifact '{norm_name}' is blocked by Layer-0/sentinel policy")
+        st = artifact_resolved.stat()
+        raw_size = int(st.st_size)
+        with artifact_resolved.open("rb") as fh:
+            raw_bytes = fh.read(_MAX_ARTIFACT_RAW_BYTES + 1)
+        if len(raw_bytes) > _MAX_ARTIFACT_RAW_BYTES:
+            raw_bytes = raw_bytes[:_MAX_ARTIFACT_RAW_BYTES]
+            raw_capped = True
+        storage_kind = "live"
+        display_source = sanitize_display_path(str(live_candidate))
+    elif arch_path is not None:
+        target_member = f"brain/{cid}/{norm_name}"
+        try:
+            with (
+                open_binary_maybe_zst(arch_path) as zfh,
+                tarfile.open(fileobj=zfh, mode="r|") as tf,
+            ):
+                for member in tf:
+                    mname = _norm_tar_member_name(member.name)
+                    if mname != target_member:
+                        continue
+                    if not member.isfile():
+                        raise ValueError(
+                            f"Artifact '{norm_name}' inside archive is not a regular file"
+                        )
+                    ef = tf.extractfile(member)
+                    if ef is None:
+                        raise ValueError(f"Artifact '{norm_name}' could not be extracted from archive")
+                    raw_size = int(member.size)
+                    raw_bytes = ef.read(_MAX_ARTIFACT_RAW_BYTES + 1)
+                    if len(raw_bytes) > _MAX_ARTIFACT_RAW_BYTES:
+                        raw_bytes = raw_bytes[:_MAX_ARTIFACT_RAW_BYTES]
+                        raw_capped = True
+                    storage_kind = "archived_zst"
+                    display_source = sanitize_display_path(str(arch_path))
+                    break
+        except ArchiveCorruptError:
+            raise
+        except (tarfile.TarError, EOFError) as exc:
+            raise ArchiveCorruptError(
+                f"Corrupt or truncated tar archive {arch_path.name}: {exc}"
+            ) from exc
+
+    if raw_bytes is None:
+        raise ValueError(f"Artifact '{norm_name}' not found for session '{cid}'")
+
+    decoded = raw_bytes.decode("utf-8", errors="replace")
+    clean, redaction_count, suppression_reason = redact_record_text(decoded)
+    total_chars = len(clean)
+    was_truncated = raw_capped or (total_chars > max_chars)
+    content = clean[:max_chars]
+    safe_title = sanitize_title(str(row_meta.get("title") or ""))
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "source_agent": "antigravity-cli",
+        "mode": "read",
+        "summary": {
+            "harness": "agy",
+            "status": "complete",
+            "session_id": cid,
+            "conversation_id": cid,
+            "title": safe_title,
+            "artifact_name": norm_name,
+            "storage": storage_kind,
+            "bytes": raw_size,
+            "total_chars": total_chars,
+            "truncated": was_truncated,
+            "redactions": redaction_count,
+            "records_suppressed": 1 if suppression_reason else 0,
+        },
+        "next_commands": [],
+        "collector": {
+            "name": COLLECTOR_NAME,
+            "version": COLLECTOR_VERSION,
+            "script_sha256": script_sha256(),
+            "collector_bundle_sha256": compute_bundle_sha256(SCRIPT_PATH),
+            "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        },
+        "session": {
+            "session_id": cid,
+            "conversation_id": cid,
+            "title": safe_title,
+            "storage": storage_kind,
+            "file": display_source,
+        },
+        "artifact": {
+            "name": norm_name,
+            "storage": storage_kind,
+            "bytes": raw_size,
+            "total_chars": total_chars,
+            "truncated": was_truncated,
+            "redactions": redaction_count,
+            "suppression_reason": suppression_reason,
+            "content": content,
+        },
+        "diagnostics": {"status": "complete"},
+    }
+
+
+def read_agy_session(
+    agy_home: Path,
+    session_id_prefix: str,
+    *,
+    include_tool_outline: bool,
+    match_terms: list[str],
+    page: int,
+    page_size: int,
+    max_chars_per_record: int,
+    offset: int | None = None,
+    tail: int | None = None,
+    kinds: Sequence[str] | frozenset[str] | None = None,
+    use_regex: bool = False,
+    output_format: str = "json",
+    archived_convs: dict[str, Path] | None = None,
+    excluded_session_ids: Sequence[str] = (),
+    project_root: Path | None = None,
+    enforce_project_scope: bool = False,
+    archive_root: Path | None = None,
+    agy_home_arg: str | None = None,
+    home_arg: str | None = None,
+    archive_dir_arg: str | None = None,
+    no_archive: bool = False,
+) -> dict[str, Any]:
+    """Unified `--mode read` over `transcript.jsonl` + optional `swarm/board.jsonl` (live or archived)."""
+    if tail is not None and tail <= 0:
+        raise ValueError("--tail must be a positive integer")
+
+    if isinstance(kinds, frozenset):
+        kinds_filter: frozenset[str] | None = kinds if kinds else None
+    elif kinds:
+        kinds_filter = parse_kinds_filter(list(kinds))
+    else:
+        kinds_filter = None
+
+    cleaned_terms = [t.strip() for t in match_terms if t and t.strip()]
+    match_pred = compile_match_predicate(cleaned_terms, use_regex=use_regex)
+    lazy_mode = not cleaned_terms
+
+    cid, row_meta, brain_dir, tpath, arch_path, need_transcript_scope_check, pstr = (
+        _resolve_read_session_context(
+            agy_home,
+            session_id_prefix,
+            archived_convs=archived_convs,
+            excluded_session_ids=excluded_session_ids,
+            project_root=project_root,
+            enforce_project_scope=enforce_project_scope,
+            archive_root=archive_root,
+        )
+    )
+
     front = None
     storage_kind = "live"
     if tpath.is_file():
@@ -746,29 +1424,45 @@ def read_agy_session(
     else:
         raise ValueError(f"Transcript missing for conversation '{cid}'")
 
-    records: list[dict[str, Any]] = []
+    records_store: Any = collections.deque(maxlen=tail) if tail is not None else []
+    total_records = 0
     redactions = 0
     suppressed = 0
-    lowered_terms = [t.casefold() for t in match_terms if t.strip()]
-    lazy_redact = not lowered_terms
+    touches_project_root = not need_transcript_scope_check
+
+    def _kind_allowed(raw_kind: str) -> bool:
+        return kinds_filter is None or _canonical_record_kind(raw_kind) in kinds_filter
+
+    def _append_record(rec: dict[str, Any]) -> None:
+        nonlocal total_records
+        total_records += 1
+        records_store.append(rec)
 
     def _add_text_record(
         base: dict[str, Any],
         raw_text: str,
     ) -> None:
         nonlocal redactions, suppressed
-        if lazy_redact:
-            base["_raw_text"] = raw_text
-            records.append(base)
+        if not _kind_allowed(str(base.get("kind") or "")):
             return
+        if lazy_mode:
+            base["_raw_text"] = raw_text
+            _append_record(base)
+            return
+        # Match against FULL redacted text BEFORE truncating to `max_chars_per_record`.
         clean, r_cnt, sup_r = redact_record_text(raw_text)
         redactions += r_cnt
         if sup_r:
             suppressed += 1
-        base["text"] = clean[:max_chars_per_record]
-        base["truncated"] = len(clean) > max_chars_per_record
+        if not match_pred(clean):
+            return
+        excerpt, was_trunc = _excerpt_around_match(
+            clean, cleaned_terms, max_chars_per_record, use_regex=use_regex
+        )
+        base["text"] = excerpt
+        base["truncated"] = was_trunc
         base["suppression_reason"] = sup_r
-        records.append(base)
+        _append_record(base)
 
     with transcript_ctx as fh:
         for lineno, line in enumerate(fh, 1):
@@ -814,33 +1508,40 @@ def read_agy_session(
                         },
                         content,
                     )
-                if include_tool_outline:
-                    for tc in obj.get("tool_calls") or []:
+                tcalls = obj.get("tool_calls") or []
+                if need_transcript_scope_check and not touches_project_root:
+                    for tc in tcalls:
+                        if isinstance(tc, dict) and any(
+                            path_is_under(tp, pstr) for tp in _extract_safe_touched_paths(tc)
+                        ):
+                            touches_project_root = True
+                            break
+                if include_tool_outline and _kind_allowed("tool"):
+                    for tc in tcalls:
                         if not isinstance(tc, dict):
                             continue
-                        tname = str(
-                            tc.get("name")
-                            or tc.get("tool")
-                            or (tc.get("function") or {}).get("name")
-                            or "unknown"
-                        )
-                        raw_args = tc.get("arguments") or tc.get("input") or tc.get("args")
-                        tool_input: Any = raw_args
-                        if isinstance(raw_args, str):
-                            try:
-                                tool_input = loads_json(raw_args)
-                            except (ValueError, UnicodeError):
-                                tool_input = raw_args
-                        outline = summarize_tool_call(tname, tool_input)
-                        records.append(
-                            {
-                                "source": "transcript",
-                                "line": lineno,
-                                "kind": "tool",
-                                "timestamp_utc": ts_iso,
-                                "tool": outline,
-                            }
-                        )
+                        if lazy_mode:
+                            _append_record(
+                                {
+                                    "source": "transcript",
+                                    "line": lineno,
+                                    "kind": "tool",
+                                    "timestamp_utc": ts_iso,
+                                    "_raw_tool_call": tc,
+                                }
+                            )
+                        else:
+                            outline = _summarize_raw_tool_call(tc)
+                            if match_pred(json.dumps(outline, ensure_ascii=False)):
+                                _append_record(
+                                    {
+                                        "source": "transcript",
+                                        "line": lineno,
+                                        "kind": "tool",
+                                        "timestamp_utc": ts_iso,
+                                        "tool": outline,
+                                    }
+                                )
             elif rtype == "ERROR_MESSAGE":
                 err_txt = str(obj.get("content") or obj.get("error") or obj.get("message") or "").strip()
                 if err_txt:
@@ -854,66 +1555,69 @@ def read_agy_session(
                         err_txt,
                     )
 
-    # Also include swarm board posts if `.system_generated/swarm/board.jsonl` exists (live or archived)!
-    board_path = brain_dir / ".system_generated" / "swarm" / "board.jsonl"
-    board_ctx: Any = None
-    if front is not None and front.swarm_board_bytes is not None:
-        board_ctx = io.BytesIO(front.swarm_board_bytes)
-    elif board_path.is_file():
-        board_ctx = board_path.open("rb")
-    if board_ctx is not None:
-        try:
-            with board_ctx as bfh:
-                for lineno, line in enumerate(bfh, 1):
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = loads_json(line)
-                    except (ValueError, UnicodeError):
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    body = str(obj.get("body") or obj.get("message") or obj.get("content") or "").strip()
-                    if not body:
-                        continue
-                    dt = parse_iso_utc(obj.get("timestamp") or obj.get("created_at"))
-                    _add_text_record(
-                        {
-                            "source": "swarm_board",
-                            "line": lineno,
-                            "kind": "swarm_post",
-                            "author": str(obj.get("author") or obj.get("sender") or ""),
-                            "timestamp_utc": dt.isoformat() if dt else "",
-                        },
-                        body,
-                    )
-        except OSError:
-            pass
+    if enforce_project_scope and not touches_project_root:
+        raise ValueError(f"Session '{cid}' is outside project scope '{pstr}'")
 
-    if lowered_terms:
-        records = [
-            r
-            for r in records
-            if any(
-                term in (str(r.get("text") or "") + " " + json.dumps(r.get("tool") or {})).casefold()
-                for term in lowered_terms
-            )
-        ]
+    # Also include swarm board posts if `.system_generated/swarm/board.jsonl` exists (live or archived) and allowed!
+    if _kind_allowed("swarm_post"):
+        board_path = brain_dir / ".system_generated" / "swarm" / "board.jsonl"
+        board_ctx: Any = None
+        if front is not None and front.swarm_board_bytes is not None:
+            board_ctx = io.BytesIO(front.swarm_board_bytes)
+        elif board_path.is_file() and not is_blocked_or_sentinel_path(board_path, stop_at=agy_home):
+            board_ctx = board_path.open("rb")
+        if board_ctx is not None:
+            try:
+                with board_ctx as bfh:
+                    for lineno, line in enumerate(bfh, 1):
+                        if not line.strip():
+                            continue
+                        try:
+                            obj = loads_json(line)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        body = str(obj.get("body") or obj.get("message") or obj.get("content") or "").strip()
+                        if not body:
+                            continue
+                        dt = parse_iso_utc(obj.get("timestamp") or obj.get("created_at"))
+                        _add_text_record(
+                            {
+                                "source": "swarm_board",
+                                "line": lineno,
+                                "kind": "swarm_post",
+                                "author": str(obj.get("author") or obj.get("sender") or ""),
+                                "timestamp_utc": dt.isoformat() if dt else "",
+                            },
+                            body,
+                        )
+            except OSError:
+                pass
 
-    total_records = len(records)
-    pagination = build_pagination(
-        total_records=total_records,
-        page=page if offset is None else None,
-        page_size=page_size,
-        offset=offset,
-        limit=page_size,
-    )
-    eff_offset = pagination["offset"]
+    if tail is not None:
+        tail_offset = max(0, total_records - tail)
+        pagination = build_pagination(
+            total_records=total_records,
+            offset=tail_offset,
+            limit=tail,
+        )
+        page_records = list(records_store)
+    else:
+        pagination = build_pagination(
+            total_records=total_records,
+            page=page if offset is None else None,
+            page_size=page_size,
+            offset=offset,
+            limit=page_size,
+        )
+        eff_offset = pagination["offset"]
+        page_records = records_store[eff_offset : eff_offset + page_size]
+
     eff_page = pagination["page"]
     total_pages = pagination["total_pages"]
-    page_records = records[eff_offset : eff_offset + page_size]
 
-    if lazy_redact:
+    if lazy_mode:
         finalized: list[dict[str, Any]] = []
         for rec in page_records:
             if "_raw_text" in rec:
@@ -924,16 +1628,31 @@ def read_agy_session(
                 rec["text"] = clean[:max_chars_per_record]
                 rec["truncated"] = len(clean) > max_chars_per_record
                 rec["suppression_reason"] = sup_r
+            elif "_raw_tool_call" in rec:
+                rec["tool"] = _summarize_raw_tool_call(rec.pop("_raw_tool_call"))
             finalized.append(rec)
         page_records = finalized
 
     next_commands: list[str] = []
     if pagination["has_more"]:
         next_commands.append(
-            f'uv run --no-project --with tzdata -- python "{SCRIPT_PATH}" '
-            f"--mode read --session-id {cid} --page {eff_page + 1} --page-size {page_size}"
+            _build_read_next_command(
+                cid,
+                pagination=pagination,
+                used_offset=(offset is not None),
+                match_terms=match_terms,
+                use_regex=use_regex,
+                kinds_filter=kinds_filter,
+                include_tool_outline=include_tool_outline,
+                output_format=output_format,
+                agy_home_arg=agy_home_arg,
+                home_arg=home_arg,
+                archive_dir_arg=archive_dir_arg,
+                no_archive=no_archive,
+            )
         )
 
+    safe_title = sanitize_title(str(row_meta.get("title") or ""))
     return {
         "schema_version": SCHEMA_VERSION,
         "source_agent": "antigravity-cli",
@@ -943,7 +1662,7 @@ def read_agy_session(
             "status": "complete",
             "session_id": cid,
             "conversation_id": cid,
-            "title": str(row_meta.get("title") or ""),
+            "title": safe_title,
             "total_records": total_records,
             "page": eff_page,
             "total_pages": total_pages,
@@ -962,7 +1681,7 @@ def read_agy_session(
         "session": {
             "session_id": cid,
             "conversation_id": cid,
-            "title": str(row_meta.get("title") or ""),
+            "title": safe_title,
             "storage": storage_kind,
             "file": display_source,
             "swarm": (
@@ -972,7 +1691,7 @@ def read_agy_session(
                     display_source,
                 )
                 if front is not None
-                else inspect_swarm_dir(brain_dir)
+                else inspect_swarm_dir(brain_dir, stop_at=agy_home)
             ),
         },
         "pagination": pagination,
@@ -981,9 +1700,91 @@ def read_agy_session(
     }
 
 
+def render_text(payload: dict[str, Any], *, window_label: str = "") -> str:
+    mode = payload.get("mode")
+    next_cmds = payload.get("next_commands") or []
+    next_cmd = next_cmds[0] if next_cmds else None
+
+    if mode == "read":
+        s = payload["session"]
+        if "artifact" in payload:
+            art = payload["artifact"]
+            trunc_part = " truncated" if art.get("truncated") else ""
+            header = (
+                f"[agy|read|{payload['diagnostics']['status']}] session={s['conversation_id']} "
+                f"artifact={art['name']} storage={art['storage']} bytes={art['bytes']} "
+                f"chars={len(art['content'])}/{art['total_chars']}{trunc_part}"
+            )
+            body = str(art.get("content") or "")
+            return f"{header}\n{body}\n" if body else f"{header}\n"
+        adapted_records = [
+            ({**rec, "tools": [rec["tool"]]} if "tool" in rec and "tools" not in rec else rec)
+            for rec in payload["records"]
+        ]
+        return format_read_records_text(
+            harness="agy",
+            session_id=s["conversation_id"],
+            records=adapted_records,
+            pagination=payload["pagination"],
+            title=s.get("title") or "",
+            status=payload["diagnostics"]["status"],
+            next_command=next_cmd,
+        )
+
+    if mode == "locate":
+        loc = payload["locator"]
+        return format_locate_text(
+            harness="agy",
+            items=loc["candidates"],
+            total_matched=loc["candidate_count"],
+            status=payload["diagnostics"]["status"],
+            window_label=window_label,
+            next_command=next_cmd,
+        )
+
+    cov = payload["coverage"]
+    status = payload["diagnostics"]["status"]
+    lines = [
+        (
+            f"[agy|evidence|{status}] window={window_label} sessions={len(payload['sessions'])} "
+            f"interactive={cov['interactive_tui_in_range']} non_tui={cov['top_level_non_tui_in_range']} "
+            f"subagents={cov['subagent_in_range']} batch={cov['headless_batch_in_range']}"
+        )
+    ]
+    for s in payload["sessions"]:
+        ts = str(s.get("event_time_max") or s.get("last_modified_time") or "-")
+        if len(ts) >= 19 and "T" in ts:
+            ts = ts[:19].replace("T", " ")
+        cls = str(s.get("classification") or "")
+        cls_part = f" [{cls}]" if cls and cls != "interactive_tui" else ""
+        st_part = " [zst]" if s.get("storage") == "archived_zst" else ""
+        title = str(s.get("title") or "").strip()
+        title_part = f" | {title}" if title else ""
+        lines.append(
+            f"- [agy] {s['conversation_id']} ({ts}){cls_part}{st_part} "
+            f"u={s['user_turns']} a={s['assistant_turns']} tools={s['total_tool_calls']} "
+            f"err={s.get('error_count', 0)} subs={s['subagent_count']}{title_part}"
+        )
+    if next_cmd:
+        lines.append(f"NEXT: {next_cmd}")
+    return "\n".join(lines) + "\n"
+
+
 def render_markdown(payload: dict[str, Any]) -> str:
     if payload.get("mode") == "read":
         s = payload["session"]
+        if "artifact" in payload:
+            art = payload["artifact"]
+            lines = [
+                f"# AGY Artifact Read: `{s['conversation_id']}` / `{art['name']}`",
+                (
+                    f"- Storage: `{art['storage']}` · Bytes: `{art['bytes']}` · "
+                    f"Chars: `{len(art['content'])}/{art['total_chars']}` · Truncated: `{art['truncated']}`"
+                ),
+                "",
+                str(art.get("content") or ""),
+            ]
+            return "\n".join(lines) + "\n"
         pag = payload["pagination"]
         lines = [
             f"# AGY Session Read: `{s['conversation_id']}`",
@@ -1106,7 +1907,17 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Comma-separated sources ({','.join(VALID_SOURCES)})",
     )
     parser.add_argument("--repo-root", action="append", default=[], help="Repo root(s) for git context")
-    parser.add_argument("--agy-home", default=str(Path.home() / ".gemini" / "antigravity-cli"))
+    parser.add_argument("--no-git", action="store_true", help="Skip Git repository activity scanning")
+    parser.add_argument(
+        "--home",
+        default=None,
+        help="Override user home directory (derives <home>/.gemini/antigravity-cli when --agy-home is omitted)",
+    )
+    parser.add_argument(
+        "--agy-home",
+        default=None,
+        help="Override Antigravity CLI home (default: <home>/.gemini/antigravity-cli)",
+    )
     parser.add_argument("--t0-manifest", default=None, help="Optional T0 manifest JSON freezing conversation set & byte limits")
     parser.add_argument("--exclude-session-id", action="append", default=[], help="Conversation ID(s) to exclude (self-reference)")
     parser.add_argument("--activity-gap-minutes", type=int, default=30)
@@ -1114,6 +1925,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--page-size", type=int, default=25, help="Records per page for --mode read")
     parser.add_argument("--offset", type=int, default=None, help="0-based record offset alias for --mode read")
     parser.add_argument("--limit", type=int, default=None, help="Record limit alias for --mode read")
+    parser.add_argument("--tail", type=int, default=None, help="Return only the last N matching records in --mode read")
+    parser.add_argument(
+        "--kinds",
+        action="append",
+        default=[],
+        help="Repeatable/comma-separated record kinds filter for --mode read (user,assistant,tool,error,swarm)",
+    )
+    parser.add_argument(
+        "--regex",
+        action="store_true",
+        default=False,
+        help="Interpret --match terms as case-insensitive regular expressions in --mode read",
+    )
+    parser.add_argument(
+        "--read-artifact",
+        default=None,
+        help="Read a named brain artifact (e.g. audit-report.md or scratch/notes.md) in --mode read",
+    )
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_ARTIFACT_MAX_CHARS,
+        help=f"Maximum characters returned by --read-artifact (default: {DEFAULT_ARTIFACT_MAX_CHARS})",
+    )
     parser.add_argument("--no-cache", action="store_true", help="Disable the read-only sidecar metadata index cache")
     parser.add_argument("--cache-path", default=None, help="Override path to the read-only sidecar SQLite index")
     parser.add_argument("--archive-dir", default=None, help="Override cold-archive directory (default ~/.local/share/session-archive)")
@@ -1132,7 +1967,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Omit tool outlines in --mode read",
     )
     parser.add_argument("--max-chars-per-record", type=int, default=4000)
-    parser.add_argument("--format", choices=["json", "markdown"], default="json")
+    parser.add_argument("--format", choices=["json", "markdown", "text"], default="json")
     parser.add_argument("--output", default=None, help="Output file path (atomic 0600); stdout if omitted")
     args = parser.parse_args(argv)
 
@@ -1150,43 +1985,141 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    agy_home = Path(args.agy_home).expanduser().resolve()
-    if is_blocked_store_path(agy_home):
-        print(f"ERROR: agy_home blocked by Layer-0 PII policy: {agy_home}", file=sys.stderr)
+    effective_home = Path(args.home).expanduser() if args.home else Path.home()
+    if args.agy_home:
+        raw_agy_home = Path(args.agy_home).expanduser()
+    else:
+        raw_agy_home = effective_home / ".gemini" / "antigravity-cli"
+
+    if is_blocked_or_sentinel_path(raw_agy_home):
+        print(f"ERROR: agy_home blocked by Layer-0/sentinel policy: {raw_agy_home}", file=sys.stderr)
+        return 2
+    agy_home = raw_agy_home.resolve()
+    if is_blocked_or_sentinel_path(agy_home):
+        print(f"ERROR: agy_home blocked by Layer-0/sentinel policy: {agy_home}", file=sys.stderr)
         return 2
 
     archive_root = resolve_archive_root(
         store_root=agy_home,
         archive_dir=getattr(args, "archive_dir", None),
         no_archive=bool(getattr(args, "no_archive", False)),
+        home=effective_home if args.home else None,
     )
     archived_convs = discover_agy_archives(archive_root)
+
+    if args.read_artifact is not None and args.mode != "read":
+        print("ERROR: --read-artifact is only supported with --mode read", file=sys.stderr)
+        return 2
 
     if args.mode == "read":
         if not args.session_id:
             print("ERROR: --mode read requires --session-id", file=sys.stderr)
             return 2
+        read_project_root = (
+            Path(args.project_root).expanduser().resolve()
+            if args.project_root
+            else Path.cwd().resolve()
+        )
+        enforce_read_project_scope = (args.scope == "project") or (
+            args.scope == "local" and args.project_root is not None
+        )
+        if args.read_artifact is not None:
+            if args.max_chars <= 0:
+                print("ERROR: --max-chars must be a positive integer", file=sys.stderr)
+                return 2
+            try:
+                payload = read_agy_artifact(
+                    agy_home,
+                    args.session_id,
+                    args.read_artifact,
+                    max_chars=args.max_chars,
+                    archived_convs=archived_convs,
+                    excluded_session_ids=args.exclude_session_id or (),
+                    project_root=read_project_root,
+                    enforce_project_scope=enforce_read_project_scope,
+                    archive_root=archive_root,
+                )
+            except (ValueError, ArchiveCorruptError, OSError) as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            if args.format == "json":
+                rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+            elif args.format == "text":
+                rendered = render_text(payload)
+            else:
+                rendered = render_markdown(payload)
+            art = payload["artifact"]
+            summary_lines = build_summary_lines(
+                harness="agy",
+                mode="read",
+                status="complete",
+                window_label=f"artifact={art['name']}",
+                matched_count=1,
+                top_ids=[payload["session"]["conversation_id"]],
+                warnings_count=0,
+                output_path=Path(args.output).expanduser() if args.output else None,
+                bytes_written=len(rendered.encode("utf-8")),
+                next_command=None,
+            )
+            emit_cli_output(
+                payload_text=rendered,
+                output_path=Path(args.output).expanduser() if args.output else None,
+                summary_lines=summary_lines,
+                mode_is_json_stdout=(args.format == "json"),
+            )
+            return 0
+
+        if args.tail is not None and args.tail <= 0:
+            print("ERROR: --tail must be a positive integer", file=sys.stderr)
+            return 2
+        if args.limit is not None and args.limit <= 0:
+            print("ERROR: --limit must be a positive integer", file=sys.stderr)
+            return 2
+        if args.offset is not None and args.offset < 0:
+            print("ERROR: --offset must be >= 0", file=sys.stderr)
+            return 2
+        if args.page_size <= 0:
+            print("ERROR: --page-size must be a positive integer", file=sys.stderr)
+            return 2
+        if args.tail is None and args.offset is None and args.page <= 0:
+            print("ERROR: --page must be a positive integer", file=sys.stderr)
+            return 2
         try:
-            eff_page_size = max(1, args.limit if args.limit is not None else args.page_size)
+            kinds_filter = parse_kinds_filter(args.kinds)
+            compile_match_predicate(args.match, use_regex=bool(args.regex))
+            eff_page_size = args.limit if args.limit is not None else args.page_size
             payload = read_agy_session(
                 agy_home,
                 args.session_id,
                 include_tool_outline=args.include_tool_outline,
                 match_terms=args.match,
-                page=max(1, args.page),
+                page=args.page,
                 page_size=eff_page_size,
                 max_chars_per_record=max(200, args.max_chars_per_record),
                 offset=args.offset,
+                tail=args.tail,
+                kinds=kinds_filter,
+                use_regex=bool(args.regex),
+                output_format=args.format,
                 archived_convs=archived_convs,
+                excluded_session_ids=args.exclude_session_id or (),
+                project_root=read_project_root,
+                enforce_project_scope=enforce_read_project_scope,
+                archive_root=archive_root,
+                agy_home_arg=args.agy_home,
+                home_arg=args.home,
+                archive_dir_arg=args.archive_dir,
+                no_archive=bool(args.no_archive),
             )
-        except ValueError as exc:
+        except (ValueError, ArchiveCorruptError, OSError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
-        rendered = (
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-            if args.format == "json"
-            else render_markdown(payload)
-        )
+        if args.format == "json":
+            rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        elif args.format == "text":
+            rendered = render_text(payload)
+        else:
+            rendered = render_markdown(payload)
         pag = payload["pagination"]
         next_cmds = payload.get("next_commands") or []
         summary_lines = build_summary_lines(
@@ -1259,7 +2192,14 @@ def main(argv: list[str] | None = None) -> int:
     # 1. History
     hist_path = agy_home / "history.jsonl"
     hist_conv_ids, hist_entries, hist_manifest, hist_status, hist_warnings = (
-        read_history(hist_path, start_utc, end_utc, t0_hist_bytes, need_hash=(args.mode != "locate"))
+        read_history(
+            hist_path,
+            start_utc,
+            end_utc,
+            t0_hist_bytes,
+            need_hash=(args.mode != "locate"),
+            stop_at=agy_home,
+        )
         if "history" in sources
         else (set(), [], {}, "skipped", [])
     )
@@ -1267,20 +2207,21 @@ def main(argv: list[str] | None = None) -> int:
     # 2. Summaries DB (strict RO SQLite via _common)
     sum_path = agy_home / "conversation_summaries.db"
     summary_rows, sum_status, sum_warnings = (
-        open_ro_summaries(sum_path) if "summaries" in sources else ([], "skipped", [])
+        open_ro_summaries(sum_path, stop_at=agy_home) if "summaries" in sources else ([], "skipped", [])
     )
 
-    # Expand self-reference exclusions transitively across all nesting depths!
+    # Expand self-reference exclusions (unambiguous prefix + transitive across all nesting depths)!
+    excluded_ids = _resolve_excluded_ids(
+        excluded_ids,
+        summary_rows,
+        extra_cids=hist_conv_ids | set(archived_convs.keys()),
+    )
     if excluded_ids:
-        changed = True
-        while changed:
-            changed = False
-            for row in summary_rows:
-                parent_id = (row.get("parent_conversation_id") or "").strip()
-                cid = row["conversation_id"]
-                if parent_id in excluded_ids and cid not in excluded_ids:
-                    excluded_ids.add(cid)
-                    changed = True
+        hist_entries = [
+            h
+            for h in hist_entries
+            if not (h.get("conversation_id") and h["conversation_id"] in excluded_ids)
+        ]
 
     # Resolve session prefix if --session-id passed
     target_session_id: str | None = None
@@ -1364,8 +2305,13 @@ def main(argv: list[str] | None = None) -> int:
         Fixes the 100% $HOME leak: NEVER blindly accept `pstr.startswith(wp + '/')`!
         Sessions launched in an ancestor dir (e.g. `/home/user`) are only admitted
         to `--scope project` if their transcript actually touches files under `project_root`.
+        Passing `--session-id` narrows the selection but NEVER bypasses `--scope project`.
         """
         cid = row["conversation_id"]
+        if target_session_id and not (
+            cid == target_session_id or row.get("parent_conversation_id") == target_session_id
+        ):
+            return "excluded"
         if args.scope == "global":
             return "direct"
         if args.scope == "session":
@@ -1374,10 +2320,6 @@ def main(argv: list[str] | None = None) -> int:
                 if cid == target_session_id or row.get("parent_conversation_id") == target_session_id
                 else "excluded"
             )
-        if target_session_id and (
-            cid == target_session_id or row.get("parent_conversation_id") == target_session_id
-        ):
-            return "direct"
         pstr = str(project_root)
         saw_ancestor = False
         for wp in row_workspace_paths(row):
@@ -1392,6 +2334,10 @@ def main(argv: list[str] | None = None) -> int:
     source_manifest: list[dict[str, Any]] = [hist_manifest] if hist_manifest else []
     missing_transcripts = 0
     zero_ts_stubs_filtered = 0
+    aborted_empty_stubs_filtered = 0
+    blocked_conversations_filtered = 0
+    blocked_cids: set[str] = set()
+    transcript_warnings: list[str] = []
     all_interactive_ts: list[datetime.datetime] = []
     subagent_in_range_count = 0
 
@@ -1411,6 +2357,7 @@ def main(argv: list[str] | None = None) -> int:
 
     hist_in_range_cids = {h["conversation_id"] for h in hist_entries if h.get("conversation_id")}
     need_transcript_hash = args.mode != "locate"
+    pstr_for_scope = str(project_root) if args.scope in ("project", "local") else None
 
     # Batch-lookup sidecar cache entries across all candidate transcripts (live + archived .tar.zst).
     eligible_rows: list[tuple[dict[str, Any], str, str, Path, Path | None, datetime.datetime | None, int]] = []
@@ -1425,14 +2372,41 @@ def main(argv: list[str] | None = None) -> int:
         step_count = int(row.get("step_count") or 0)
         brain_dir = agy_home / "brain" / cid
         tpath = brain_dir / ".system_generated" / "logs" / "transcript.jsonl"
-        arch_path = None if tpath.is_file() else archived_convs.get(cid)
+
+        # Enforce Layer-0 firewall & `.no-cloud-analysis` sentinel on brain dir & transcript!
+        if is_blocked_or_sentinel_path(brain_dir, stop_at=agy_home) or (
+            (tpath.exists() or tpath.is_symlink())
+            and is_blocked_or_sentinel_path(tpath, stop_at=agy_home)
+        ):
+            blocked_conversations_filtered += 1
+            blocked_cids.add(cid)
+            continue
+
+        raw_arch = None if tpath.is_file() else archived_convs.get(cid)
+        if raw_arch is not None and is_blocked_or_sentinel_path(raw_arch, stop_at=archive_root):
+            blocked_conversations_filtered += 1
+            blocked_cids.add(cid)
+            continue
+        arch_path = raw_arch
 
         # Filter out 0-step / 0001-01-01 IDLE stubs BEFORE counting missing transcripts!
-        if not tpath.is_file() and arch_path is None and step_count == 0 and (lmt is None or lmt_raw.startswith("0001-01-01")):
+        if (
+            not tpath.is_file()
+            and arch_path is None
+            and step_count == 0
+            and (lmt is None or lmt_raw.startswith("0001-01-01"))
+        ):
             zero_ts_stubs_filtered += 1
             continue
 
         if lmt is not None and lmt < start_utc:
+            continue
+
+        # Separate genuinely aborted tiny stubs (`step_count <= 2`, no transcript ever created)
+        # into `aborted_empty_stubs_filtered` (info) instead of marking `status = "partial"`.
+        if not tpath.is_file() and arch_path is None and step_count <= 2:
+            if (lmt is not None and start_utc <= lmt < end_utc) or cid in hist_in_range_cids:
+                aborted_empty_stubs_filtered += 1
             continue
 
         eligible_rows.append((row, row_class, scope_status, tpath, arch_path, lmt, step_count))
@@ -1441,6 +2415,12 @@ def main(argv: list[str] | None = None) -> int:
         elif arch_path is not None:
             tpaths_to_check.append(arch_path)
 
+    if blocked_cids:
+        hist_entries = [
+            h for h in hist_entries if not (h.get("conversation_id") and h["conversation_id"] in blocked_cids)
+        ]
+        hist_in_range_cids -= blocked_cids
+
     cache_stats: dict[str, Any] = {"enabled": False, "hits": 0, "misses": 0, "writes": 0}
     with SidecarIndexCache(
         harness="agy",
@@ -1448,15 +2428,41 @@ def main(argv: list[str] | None = None) -> int:
         cache_path=Path(args.cache_path) if args.cache_path else None,
         disabled=bool(args.no_cache),
     ) as idx_cache:
-        cached_map = idx_cache.get_many(tpaths_to_check) if idx_cache.active else {}
+        cached_map = (
+            idx_cache.get_many(
+                tpaths_to_check,
+                include_search_text=(args.mode == "locate" and bool(args.match)),
+            )
+            if idx_cache.active
+            else {}
+        )
         for row, row_class, scope_status, tpath, arch_path, lmt, step_count in eligible_rows:
             cid = row["conversation_id"]
             brain_dir = agy_home / "brain" / cid
-            title = str(row.get("title") or "")
-            title_hit = any(t.lower() in title.lower() for t in args.match) if args.match else False
+            raw_title = str(row.get("title") or "")
+            title = sanitize_title(raw_title)
+            title_suppressed, _ = should_suppress_record(raw_title)
+            title_hit = any(t.casefold() in title.casefold() for t in args.match) if args.match else False
             t_max = (t0_agy_convs.get(cid) or {}).get("transcript_bytes") if t0_agy_convs else None
             has_live = tpath.is_file()
             source_path = tpath if has_live else arch_path
+
+            # Check live swarm board path & stat signature (for cache freshness & locate prefilter).
+            live_board_path = brain_dir / ".system_generated" / "swarm" / "board.jsonl"
+            live_board_allowed = (
+                has_live
+                and "swarm" in sources
+                and live_board_path.is_file()
+                and not is_blocked_or_sentinel_path(live_board_path, stop_at=agy_home)
+            )
+            live_board_sig: list[int] | None = None
+            if live_board_allowed:
+                try:
+                    bst = live_board_path.stat()
+                    live_board_sig = [bst.st_mtime_ns, bst.st_size]
+                except OSError:
+                    live_board_allowed = False
+                    live_board_sig = None
 
             norm_tpath = (
                 str(source_path.expanduser().resolve(strict=False))
@@ -1464,6 +2470,15 @@ def main(argv: list[str] | None = None) -> int:
                 else ""
             )
             cached = cached_map.get(norm_tpath) if (norm_tpath and t_max is None) else None
+            if (
+                cached is not None
+                and has_live
+                and "swarm" in sources
+                and cached.meta.get("swarm_board_sig") != live_board_sig
+            ):
+                cached = None
+
+            cache_match_res: bool | None = None
             if cached is not None and args.mode == "locate":
                 if cached.min_ts_utc and cached.max_ts_utc and cid not in hist_in_range_cids:
                     c_min = parse_iso_utc(cached.min_ts_utc)
@@ -1471,30 +2486,40 @@ def main(argv: list[str] | None = None) -> int:
                     if c_min is not None and c_max is not None and (c_max < start_utc or c_min >= end_utc):
                         continue
                 if args.match and not title_hit:
-                    m_res = cached.matches_all_or_any(args.match)
-                    if m_res is False:
+                    cache_match_res = cached.matches_all_or_any(args.match)
+                    if cache_match_res is False:
                         continue
-                    if m_res is None:
-                        if has_live and not file_contains_any_ascii_term(tpath, args.match):
-                            continue
-                        if (
-                            not has_live
-                            and arch_path is not None
-                            and not agy_archive_contains_any_ascii_term(arch_path, cid, args.match)
-                        ):
-                            continue
-            elif cached is None and args.mode == "locate" and args.match and not title_hit:
-                if has_live and not file_contains_any_ascii_term(tpath, args.match):
-                    continue
-                if (
-                    not has_live
-                    and arch_path is not None
-                    and not agy_archive_contains_any_ascii_term(arch_path, cid, args.match)
+                    if cache_match_res is None and has_live and not (
+                        file_contains_any_ascii_term(tpath, args.match)
+                        or (
+                            live_board_allowed
+                            and file_contains_any_ascii_term(live_board_path, args.match)
+                        )
+                    ):
+                        continue
+            elif cached is None and args.mode == "locate" and args.match and not title_hit and has_live:
+                if not (
+                    file_contains_any_ascii_term(tpath, args.match)
+                    or (
+                        live_board_allowed
+                        and file_contains_any_ascii_term(live_board_path, args.match)
+                    )
                 ):
                     continue
 
+            # Capture stat_sig BEFORE reading transcript/archive so concurrent appends never freeze stale cache!
+            stat_sig: tuple[int, int, int] | None = None
+            if source_path is not None:
+                try:
+                    st = source_path.stat()
+                    stat_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+                except OSError:
+                    stat_sig = None
+
+            # Read archived .tar.zst ONCE and reuse front for both in-memory ASCII prefilter & parsing!
             arch_front = None
             has_transcript_payload = has_live
+            archive_failed = False
             if not has_live and arch_path is not None and (
                 "transcripts" in sources or "swarm" in sources or "artifacts" in sources
             ):
@@ -1506,36 +2531,119 @@ def main(argv: list[str] | None = None) -> int:
                         need_swarm=("swarm" in sources),
                     )
                     has_transcript_payload = arch_front.transcript_bytes is not None
-                except OSError:
+                except (ArchiveCorruptError, OSError) as exc:
+                    transcript_warnings.append(f"corrupt_archive:{cid}:{type(exc).__name__}")
                     arch_front = None
                     has_transcript_payload = False
+                    archive_failed = True
 
+            if (
+                not has_live
+                and arch_front is not None
+                and args.mode == "locate"
+                and args.match
+                and not title_hit
+                and (cached is None or cache_match_res is None)
+                and not _bytes_contain_any_ascii_term(
+                    [arch_front.transcript_bytes, arch_front.swarm_board_bytes],
+                    args.match,
+                )
+            ):
+                continue
+
+            # Read live swarm board bytes once when needed (for locate search, cache indexing, and metadata).
+            live_board_bytes: bytes | None = None
+            if live_board_allowed:
+                try:
+                    live_board_bytes = live_board_path.read_bytes()
+                except OSError as exc:
+                    transcript_warnings.append(f"swarm_board_read_error:{cid}:{type(exc).__name__}")
+                    live_board_bytes = None
+
+            swarm_board_bytes = (
+                live_board_bytes
+                if has_live
+                else (arch_front.swarm_board_bytes if arch_front is not None else None)
+            )
+            swarm_scan = (
+                _scan_swarm_board_bytes(swarm_board_bytes, args.match, start_utc, end_utc)
+                if ("swarm" in sources and swarm_board_bytes is not None)
+                else {"match_hits": 0, "search_parts": [], "had_suppressed": False, "timestamps": []}
+            )
+
+            td_read_failed = False
             if "transcripts" in sources and has_transcript_payload and source_path is not None:
                 cache_out: dict[str, Any] | None = (
                     {} if (idx_cache.active and cached is None and t_max is None) else None
                 )
-                td = parse_transcript(
-                    source_path,
-                    start_utc,
-                    end_utc,
-                    t_max,
-                    args.match,
-                    extract_full_prompts=(args.mode != "locate"),
-                    need_hash=need_transcript_hash,
-                    cache_out=cache_out,
-                    raw_bytes=(arch_front.transcript_bytes if arch_front is not None else None),
-                )
-                if cache_out is not None:
+                try:
+                    td = parse_transcript(
+                        source_path,
+                        start_utc,
+                        end_utc,
+                        t_max,
+                        args.match,
+                        extract_full_prompts=(args.mode != "locate"),
+                        need_hash=need_transcript_hash,
+                        cache_out=cache_out,
+                        raw_bytes=(arch_front.transcript_bytes if arch_front is not None else None),
+                        project_root_str=pstr_for_scope,
+                    )
+                except (ArchiveCorruptError, OSError) as exc:
+                    transcript_warnings.append(f"transcript_read_error:{cid}:{type(exc).__name__}")
+                    td_read_failed = True
+                    td = {
+                        "read_bytes": 0,
+                        "sha256_read_bytes": "",
+                        "user_turns": 0,
+                        "assistant_turns": 0,
+                        "error_count": 0,
+                        "error_previews": [],
+                        "tool_call_counts": {},
+                        "total_tool_calls": 0,
+                        "models_used": {},
+                        "touched_paths": [],
+                        "touches_project_root": False,
+                        "event_time_min": None,
+                        "event_time_max": None,
+                        "event_timestamps": [],
+                        "prompts": [],
+                        "prompts_capped": False,
+                        "latest_assistant_preview": None,
+                        "first_prompt_preview": "",
+                        "match_hits": 0,
+                        "had_tier2_suppressed": False,
+                        "reader_records": None,
+                        "malformed_lines": 0,
+                    }
+                if not td_read_failed and cache_out is not None:
+                    meta_to_store = (
+                        dict(cache_out["meta"]) if isinstance(cache_out.get("meta"), dict) else {}
+                    )
+                    if has_live:
+                        meta_to_store["swarm_board_sig"] = live_board_sig
+                    all_search_parts = [
+                        title,
+                        *(cache_out.get("search_parts") or []),
+                        *swarm_scan["search_parts"],
+                    ]
+                    any_suppressed = bool(
+                        cache_out.get("search_truncated")
+                        or swarm_scan["had_suppressed"]
+                        or title_suppressed
+                    )
                     idx_cache.put(
                         source_path,
                         session_id=cid,
                         min_ts_utc=str(cache_out.get("min_ts_utc") or ""),
                         max_ts_utc=str(cache_out.get("max_ts_utc") or ""),
                         title=title,
-                        meta=cache_out.get("meta") if isinstance(cache_out.get("meta"), dict) else {},
-                        search_parts=[title, *(cache_out.get("search_parts") or [])],
+                        meta=meta_to_store,
+                        search_parts=all_search_parts,
+                        search_truncated=any_suppressed,
+                        stat_sig=stat_sig,
                     )
-                if need_transcript_hash:
+                if not td_read_failed and need_transcript_hash:
                     source_manifest.append(
                         {
                             "path": sanitize_display_path(str(source_path)),
@@ -1544,7 +2652,10 @@ def main(argv: list[str] | None = None) -> int:
                         }
                     )
             else:
-                missing_transcripts += 1
+                has_hist_in_range_pre = cid in hist_in_range_cids
+                lmt_in_range_pre = lmt is not None and (start_utc <= lmt < end_utc)
+                if "transcripts" in sources and not archive_failed and (has_hist_in_range_pre or lmt_in_range_pre):
+                    missing_transcripts += 1
                 td = {
                     "user_turns": 0,
                     "assistant_turns": 0,
@@ -1554,6 +2665,7 @@ def main(argv: list[str] | None = None) -> int:
                     "total_tool_calls": 0,
                     "models_used": {},
                     "touched_paths": [],
+                    "touches_project_root": False,
                     "event_time_min": None,
                     "event_time_max": None,
                     "event_timestamps": [],
@@ -1562,18 +2674,17 @@ def main(argv: list[str] | None = None) -> int:
                     "latest_assistant_preview": None,
                     "first_prompt_preview": "",
                     "match_hits": 0,
+                    "had_tier2_suppressed": False,
                     "reader_records": None,
                     "malformed_lines": 0,
                 }
 
-            # Enforce strict $HOME-leak prevention for ancestor-workspace sessions!
-            if scope_status == "ancestor_needs_transcript_check":
-                pstr = str(project_root)
-                if not any(path_is_under(tp, pstr) for tp in td["touched_paths"]):
-                    continue
+            # Enforce strict $HOME-leak prevention for ancestor-workspace sessions (uncapped touched paths)!
+            if scope_status == "ancestor_needs_transcript_check" and not td.get("touches_project_root"):
+                continue
 
             has_hist_in_range = cid in hist_in_range_cids
-            has_events_in_range = bool(td["event_timestamps"])
+            has_events_in_range = bool(td["event_timestamps"]) or bool(swarm_scan["timestamps"])
             lmt_in_range = lmt is not None and (start_utc <= lmt < end_utc)
             if not (has_events_in_range or has_hist_in_range or (not has_transcript_payload and lmt_in_range)):
                 continue
@@ -1585,14 +2696,17 @@ def main(argv: list[str] | None = None) -> int:
             linked_subs: list[dict[str, Any]] = []
             if "subagents" in sources:
                 for sr in collect_descendant_subagents(cid):
+                    scid = sr["conversation_id"]
+                    if is_blocked_or_sentinel_path(agy_home / "brain" / scid, stop_at=agy_home):
+                        continue
                     slmt = parse_iso_utc(sr.get("last_modified_time"))
                     if slmt is not None and not (start_utc <= slmt < end_utc):
                         continue
                     subagent_in_range_count += 1
                     linked_subs.append(
                         {
-                            "session_id": sr["conversation_id"],
-                            "conversation_id": sr["conversation_id"],
+                            "session_id": scid,
+                            "conversation_id": scid,
                             "parent_conversation_id": sr.get("parent_conversation_id") or "",
                             "agent_name": sr.get("agent_name") or "",
                             "nesting_depth": int(sr.get("nesting_depth") or 1),
@@ -1603,17 +2717,32 @@ def main(argv: list[str] | None = None) -> int:
 
             if "artifacts" in sources and args.mode != "locate":
                 artifacts = (
-                    list_brain_artifacts(brain_dir)
+                    list_brain_artifacts(brain_dir, stop_at=agy_home)
                     if has_live
                     else (list(arch_front.brain_artifacts) if arch_front is not None else [])
                 )
             else:
                 artifacts = []
             if "swarm" in sources:
-                swarm_info = (
-                    inspect_swarm_dir(brain_dir)
-                    if has_live
-                    else (
+                if has_live:
+                    roster_path = brain_dir / ".system_generated" / "swarm" / "roster.json"
+                    roster_bytes: bytes | None = None
+                    if roster_path.is_file() and not is_blocked_or_sentinel_path(
+                        roster_path, stop_at=agy_home
+                    ):
+                        try:
+                            roster_bytes = roster_path.read_bytes()
+                        except OSError:
+                            roster_bytes = None
+                    swarm_info = _inspect_swarm_bytes(
+                        live_board_bytes,
+                        roster_bytes,
+                        sanitize_display_path(str(live_board_path))
+                        if live_board_bytes is not None
+                        else None,
+                    )
+                else:
+                    swarm_info = (
                         _inspect_swarm_bytes(
                             arch_front.swarm_board_bytes,
                             arch_front.swarm_roster_bytes,
@@ -1622,7 +2751,6 @@ def main(argv: list[str] | None = None) -> int:
                         if arch_front is not None and arch_path is not None
                         else None
                     )
-                )
             else:
                 swarm_info = None
 
@@ -1653,7 +2781,7 @@ def main(argv: list[str] | None = None) -> int:
                     "subagent_count": len(linked_subs),
                     "subagents": linked_subs,
                     "subagents_capped": False,
-                    "match_hits": td["match_hits"] + (1 if title_hit else 0),
+                    "match_hits": td["match_hits"] + swarm_scan["match_hits"] + (1 if title_hit else 0),
                     "reader_records": td["reader_records"],
                 }
             )
@@ -1704,20 +2832,26 @@ def main(argv: list[str] | None = None) -> int:
             counted = False
             for si in sample_indices:
                 rep = grp[si]
+                rep_cid = rep["conversation_id"]
+                rep_brain_dir = agy_home / "brain" / rep_cid
                 tpath = (
-                    agy_home
-                    / "brain"
-                    / rep["conversation_id"]
+                    rep_brain_dir
                     / ".system_generated"
                     / "logs"
                     / "transcript.jsonl"
                 )
                 sample_prompt = ""
-                rep_cid = rep["conversation_id"]
                 sample_stream: Any = None
-                if tpath.is_file():
-                    sample_stream = tpath.open("rb")
-                elif rep_cid in archived_convs:
+                if is_blocked_or_sentinel_path(rep_brain_dir, stop_at=agy_home):
+                    continue
+                if tpath.is_file() and not is_blocked_or_sentinel_path(tpath, stop_at=agy_home):
+                    try:
+                        sample_stream = tpath.open("rb")
+                    except OSError:
+                        sample_stream = None
+                elif rep_cid in archived_convs and not is_blocked_or_sentinel_path(
+                    archived_convs[rep_cid], stop_at=archive_root
+                ):
                     try:
                         rep_front = read_agy_archive_front(
                             archived_convs[rep_cid],
@@ -1727,7 +2861,8 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         if rep_front.transcript_bytes is not None:
                             sample_stream = io.BytesIO(rep_front.transcript_bytes)
-                    except Exception:
+                    except (ArchiveCorruptError, OSError) as exc:
+                        transcript_warnings.append(f"corrupt_batch_archive:{rep_cid}:{type(exc).__name__}")
                         sample_stream = None
                 if sample_stream is not None:
                     try:
@@ -1808,16 +2943,24 @@ def main(argv: list[str] | None = None) -> int:
     elif args.scope in ("project", "local", "session"):
         repo_roots = [project_root]
     else:
-        repo_roots = [Path.home() / "gitlab", Path.home() / "github"]
+        repo_roots = [effective_home / "gitlab", effective_home / "github"]
 
     git_entries, git_status = (
         collect_git_activity(repo_roots, start_utc, end_utc)
-        if ("git" in sources and args.mode != "locate")
+        if ("git" in sources and args.mode != "locate" and not args.no_git)
         else ([], "skipped")
     )
 
+    transcripts_status = (
+        "skipped"
+        if "transcripts" not in sources
+        else ("partial" if (missing_transcripts > 0 or transcript_warnings) else "ok")
+    )
     overall_status = "complete"
-    if any(st in ("partial", "unavailable") for st in (hist_status, sum_status)) or missing_transcripts > 0:
+    if (
+        any(st in ("partial", "unavailable") for st in (hist_status, sum_status))
+        or transcripts_status == "partial"
+    ):
         overall_status = "partial"
 
     interactive_in_range = sum(1 for s in sessions_out if s["classification"] == "interactive_tui")
@@ -1846,14 +2989,28 @@ def main(argv: list[str] | None = None) -> int:
         "session_id": target_session_id,
         "excluded_session_ids": sorted(excluded_ids),
     }
+    transcript_info: list[dict[str, Any]] = []
+    if aborted_empty_stubs_filtered:
+        transcript_info.append(
+            {
+                "code": "aborted_empty_stubs_filtered",
+                "severity": "info",
+                "count": aborted_empty_stubs_filtered,
+            }
+        )
     diagnostics_block = {
         "status": overall_status,
         "history": {"status": hist_status, "in_range_entries": len(hist_entries), "warnings": hist_warnings},
         "summaries": {"status": sum_status, "total_rows": len(summary_rows), "warnings": sum_warnings},
         "transcripts": {
-            "status": "partial" if missing_transcripts else "ok",
+            "status": transcripts_status,
             "missing": missing_transcripts,
             "zero_ts_stubs_filtered": zero_ts_stubs_filtered,
+            "aborted_empty_stubs_filtered": aborted_empty_stubs_filtered,
+            "blocked_filtered": blocked_conversations_filtered,
+            "corrupt_or_unreadable": len(transcript_warnings),
+            "warnings": transcript_warnings,
+            "info": transcript_info,
         },
         "git": {"status": git_status, "repos_with_commits": len(git_entries)},
         "cache": cache_stats,
@@ -1869,6 +3026,8 @@ def main(argv: list[str] | None = None) -> int:
         "headless_batch_in_range": batch_in_range,
         "batch_cluster_count": len(batch_clusters),
         "zero_ts_stubs_filtered": zero_ts_stubs_filtered,
+        "aborted_empty_stubs_filtered": aborted_empty_stubs_filtered,
+        "blocked_conversations_filtered": blocked_conversations_filtered,
         "self_excluded_count": self_excluded_count,
         "missing_transcript_count": missing_transcripts,
         "history_only_ids": hist_only_ids,
@@ -1887,7 +3046,7 @@ def main(argv: list[str] | None = None) -> int:
                 "conversation_id": s["conversation_id"],
                 "classification": s["classification"],
                 "storage": s["storage"],
-                "title": s["title"],
+                "title": s["title"][:120],
                 "match_hits": s["match_hits"],
                 "event_time_min": s["event_time_min"],
                 "event_time_max": s["event_time_max"],
@@ -1895,15 +3054,20 @@ def main(argv: list[str] | None = None) -> int:
                 "assistant_turns": s["assistant_turns"],
                 "error_count": s["error_count"],
                 "subagent_count": s["subagent_count"],
-                "workspace_paths": s["workspace_paths"],
+                "workspace_paths": s["workspace_paths"][:2],
             }
             for s in ranked[:25]
         ]
         top_ids = [c["conversation_id"] for c in top_cands[:3]]
         next_commands = (
             [
-                f'uv run --no-project --with tzdata -- python "{SCRIPT_PATH}" '
-                f"--mode read --session-id {top_ids[0]}"
+                _build_followup_read_command(
+                    top_ids[0],
+                    agy_home_arg=args.agy_home,
+                    home_arg=args.home,
+                    archive_dir_arg=args.archive_dir,
+                    no_archive=bool(args.no_archive),
+                )
             ]
             if top_ids
             else []
@@ -1921,6 +3085,7 @@ def main(argv: list[str] | None = None) -> int:
                 "interactive_tui_in_range": interactive_in_range,
                 "top_level_non_tui_in_range": top_non_tui_in_range,
                 "zero_ts_stubs_filtered": zero_ts_stubs_filtered,
+                "aborted_empty_stubs_filtered": aborted_empty_stubs_filtered,
             },
             "next_commands": next_commands,
             "collector": collector_block,
@@ -1934,15 +3099,23 @@ def main(argv: list[str] | None = None) -> int:
                 "candidate_count": len(ranked),
                 "candidates": top_cands,
             },
-            "coverage": coverage_block,
+            "coverage": {
+                **coverage_block,
+                "history_only_ids": hist_only_ids[:20],
+            },
             "diagnostics": diagnostics_block,
         }
     else:
         top_ids = [s["conversation_id"] for s in sessions_out[:3]]
         next_commands = (
             [
-                f'uv run --no-project --with tzdata -- python "{SCRIPT_PATH}" '
-                f"--mode read --session-id {top_ids[0]}"
+                _build_followup_read_command(
+                    top_ids[0],
+                    agy_home_arg=args.agy_home,
+                    home_arg=args.home,
+                    archive_dir_arg=args.archive_dir,
+                    no_archive=bool(args.no_archive),
+                )
             ]
             if top_ids
             else []
@@ -1959,6 +3132,7 @@ def main(argv: list[str] | None = None) -> int:
                 "interactive_tui_in_range": interactive_in_range,
                 "top_level_non_tui_in_range": top_non_tui_in_range,
                 "zero_ts_stubs_filtered": zero_ts_stubs_filtered,
+                "aborted_empty_stubs_filtered": aborted_empty_stubs_filtered,
             },
             "next_commands": next_commands,
             "collector": collector_block,
@@ -1988,12 +3162,22 @@ def main(argv: list[str] | None = None) -> int:
             "locator": None,
         }
 
-    rendered = (
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-        if args.format == "json"
-        else render_markdown(payload)
+    window_label = f"{start_local.isoformat(timespec='minutes')}..{end_local.isoformat(timespec='minutes')}"
+    if args.format == "json":
+        if args.mode == "locate":
+            rendered = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        else:
+            rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    elif args.format == "text":
+        rendered = render_text(payload, window_label=window_label)
+    else:
+        rendered = render_markdown(payload)
+    warnings_count = (
+        len(hist_warnings)
+        + len(sum_warnings)
+        + len(transcript_warnings)
+        + (1 if missing_transcripts else 0)
     )
-    warnings_count = len(hist_warnings) + len(sum_warnings) + (1 if missing_transcripts else 0)
     matched_count = (
         payload["locator"]["candidate_count"]
         if args.mode == "locate"
@@ -2003,7 +3187,7 @@ def main(argv: list[str] | None = None) -> int:
         harness="agy",
         mode=args.mode,
         status=overall_status,
-        window_label=f"{start_local.isoformat(timespec='minutes')}..{end_local.isoformat(timespec='minutes')}",
+        window_label=window_label,
         matched_count=matched_count,
         top_ids=top_ids,
         warnings_count=warnings_count,

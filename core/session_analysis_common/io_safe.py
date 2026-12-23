@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -14,7 +15,11 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import quote
 
-from .archive import open_binary_maybe_zst
+from .archive import (
+    ArchiveCorruptError,
+    _prepare_ascii_prefilter_needles,
+    open_binary_maybe_zst,
+)
 
 try:
     import orjson as _orjson
@@ -29,10 +34,26 @@ _T = TypeVar("_T")
 _R = TypeVar("_R")
 
 
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _sanitize_surrogates(obj: Any) -> Any:
+    if isinstance(obj, str):
+        if _LONE_SURROGATE_RE.search(obj):
+            return _LONE_SURROGATE_RE.sub("\ufffd", obj)
+        return obj
+    if isinstance(obj, list):
+        return [_sanitize_surrogates(item) for item in obj]
+    if isinstance(obj, dict):
+        return {_sanitize_surrogates(k): _sanitize_surrogates(v) for k, v in obj.items()}
+    return obj
+
+
 def loads_json(raw: bytes | bytearray | memoryview | str) -> Any:
     """Fast JSON loader using `orjson` when installed, with 100% stdlib `json` fallback.
 
-    Strips leading UTF-8 BOM transparently and raises `ValueError` (including
+    Strips leading UTF-8 BOM transparently, sanitizes lone UTF-16 surrogates (`\\ud800`..`\\udfff`)
+    to `\\ufffd` so downstream UTF-8 encoding never crashes, and raises `ValueError` (including
     `json.JSONDecodeError`) on malformed input.
     """
     if isinstance(raw, (bytes, bytearray, memoryview)):
@@ -40,12 +61,26 @@ def loads_json(raw: bytes | bytearray | memoryview | str) -> Any:
         if buf.startswith(b"\xef\xbb\xbf"):
             buf = buf[3:]
         if _orjson is not None:
-            return _orjson.loads(buf)
-        return json.loads(buf.decode("utf-8"))
+            try:
+                return _orjson.loads(buf)
+            except ValueError:
+                if b"\\u" not in buf:
+                    raise
+                return _sanitize_surrogates(json.loads(buf.decode("utf-8")))
+        parsed = json.loads(buf.decode("utf-8"))
+        return _sanitize_surrogates(parsed) if b"\\u" in buf else parsed
     text = raw.removeprefix("\ufeff")
     if _orjson is not None:
-        return _orjson.loads(text)
-    return json.loads(text)
+        try:
+            return _orjson.loads(text)
+        except ValueError:
+            if "\\u" not in text and not _LONE_SURROGATE_RE.search(text):
+                raise
+            return _sanitize_surrogates(json.loads(text))
+    parsed = json.loads(text)
+    if "\\u" in text or _LONE_SURROGATE_RE.search(text):
+        return _sanitize_surrogates(parsed)
+    return parsed
 
 
 def bounded_map(
@@ -67,17 +102,17 @@ def bounded_map(
 
 
 def file_contains_any_ascii_term(path: Path, terms: Sequence[str]) -> bool:
-    """Fast C-speed streaming byte pre-check for `--mode locate` (zero recall loss for ASCII terms).
+    """Fast C-speed streaming byte pre-check for `--mode locate` (zero recall loss).
 
     Uses 2 MiB chunks with boundary overlap so terms straddling chunk edges are never missed.
-    Returns True immediately if any search term is non-ASCII or the file cannot be read.
+    Returns True (falling back to full JSON parsing) when any search term is non-ASCII,
+    contains quote/backslash metacharacters or `ss` (German `ß` casefold), when the stream
+    contains JSON `\\u` escapes, or when the file/archive is unreadable or corrupt (so the
+    parser records diagnostics instead of silently hiding the file).
     """
-    cleaned = [t.strip() for t in terms if t and t.strip()]
-    if not cleaned:
+    needles = _prepare_ascii_prefilter_needles(terms)
+    if needles is None:
         return True
-    if not all(t.isascii() for t in cleaned):
-        return True
-    needles = tuple(t.lower().encode("ascii") for t in cleaned)
     overlap = max(len(n) for n in needles) + 16
     tail = b""
     try:
@@ -87,11 +122,13 @@ def file_contains_any_ascii_term(path: Path, terms: Sequence[str]) -> bool:
                 if not chunk:
                     return False
                 buf = (tail + chunk).lower()
+                if b"\\u" in buf:
+                    return True
                 for needle in needles:
                     if needle in buf:
                         return True
                 tail = chunk[-overlap:] if len(chunk) >= overlap else (tail + chunk)[-overlap:]
-    except OSError:
+    except (ArchiveCorruptError, OSError):
         return True
 
 
@@ -216,6 +253,20 @@ def _sqlite_ro_uri(path: Path) -> str:
     return f"file:{quote(resolved.as_posix(), safe='/')}?mode=ro"
 
 
+def _is_wal_without_shm(db_path: Path) -> bool:
+    """Return True if `db_path` has SQLite WAL header bytes (18/19 == 2) and no `-shm` file."""
+    try:
+        with db_path.open("rb") as fh:
+            header = fh.read(20)
+    except OSError:
+        return False
+    if len(header) < 20 or not header.startswith(b"SQLite format 3\x00"):
+        return False
+    if header[18] != 2 and header[19] != 2:
+        return False
+    return not Path(f"{db_path}-shm").exists()
+
+
 def open_sqlite_readonly(
     db_path: Path,
     *,
@@ -223,10 +274,11 @@ def open_sqlite_readonly(
 ) -> tuple[sqlite3.Connection | None, Path | None, list[dict[str, Any]]]:
     """Open a SQLite database strictly read-only with live `-wal` visibility.
 
-    NEVER uses `immutable=1` (which would blind live WAL-mode sessions!).
-    If the parent directory is read-only (`chmod 0o555`) and blocks SQLite from
-    mapping `-shm`, falls back to copying the DB + sibling `-wal`/`-shm` into a
-    `0o700` temp directory so read-only fixture dirs and live WAL both work.
+    NEVER uses `immutable=1` (which would blind live WAL-mode sessions!) and NEVER creates
+    `-wal`/`-shm` sidecar files in the original store directory. If the DB header indicates
+    WAL mode without an existing `-shm` file, or if the parent directory is read-only
+    (`chmod 0o555`) and blocks SQLite from mapping `-shm`, falls back to copying the DB +
+    sibling `-wal`/`-shm` into a `0o700` temp directory.
 
     Returns `(connection_or_none, temp_dir_to_cleanup, diagnostics_warnings)`.
     Caller MUST close `connection` and `shutil.rmtree(temp_dir, ignore_errors=True)`
@@ -243,10 +295,7 @@ def open_sqlite_readonly(
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         return conn
 
-    try:
-        return _connect(db_path), None, warnings
-    except sqlite3.OperationalError as exc:
-        # Read-only directory (e.g. 0o555 fixture or immutable backup) may block -shm creation.
+    def _open_snapshot(reason: str) -> tuple[sqlite3.Connection | None, Path | None, list[dict[str, Any]]]:
         tmp_dir = Path(tempfile.mkdtemp(prefix="sa-sqlite-ro-"))
         try:
             if os.name != "nt":
@@ -262,9 +311,7 @@ def open_sqlite_readonly(
                 {
                     "code": "sqlite_ro_snapshot_fallback",
                     "severity": "info",
-                    "message": (
-                        f"Opened read-only SQLite snapshot in temp dir after direct RO open failed: {exc}"
-                    ),
+                    "message": reason,
                 }
             )
             return conn, tmp_dir, warnings
@@ -274,10 +321,23 @@ def open_sqlite_readonly(
                 {
                     "code": "sqlite_open_failed",
                     "severity": "warning",
-                    "message": f"SQLite read-only open failed ({exc}); snapshot fallback failed ({snap_exc})",
+                    "message": f"SQLite read-only open failed ({reason}); snapshot fallback failed ({snap_exc})",
                 }
             )
             return None, None, warnings
+
+    if _is_wal_without_shm(db_path):
+        return _open_snapshot(
+            "Opened read-only SQLite snapshot in temp dir to avoid creating -wal/-shm in WAL-mode source directory"
+        )
+
+    try:
+        return _connect(db_path), None, warnings
+    except sqlite3.OperationalError as exc:
+        # Read-only directory (e.g. 0o555 fixture or immutable backup) may block -shm creation.
+        return _open_snapshot(
+            f"Opened read-only SQLite snapshot in temp dir after direct RO open failed: {exc}"
+        )
     except sqlite3.Error as exc:
         warnings.append(
             {

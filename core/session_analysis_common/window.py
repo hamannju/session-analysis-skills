@@ -163,14 +163,7 @@ def _parse_local_boundary(raw: str, tz: ZoneInfo, *, is_end: bool) -> datetime:
             return datetime.combine(next_day, time.min, tzinfo=tz)
         return datetime.combine(parsed_date, time.min, tzinfo=tz)
 
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    dt = datetime.fromisoformat(text)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=tz)
-    else:
-        dt = dt.astimezone(tz)
-    return dt
+    return resolve_strict_local_datetime(text, tz).astimezone(tz)
 
 
 def build_time_window(

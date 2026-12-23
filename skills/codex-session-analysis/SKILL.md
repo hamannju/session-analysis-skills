@@ -23,25 +23,25 @@ uv run --no-project --with tzdata --with orjson -- python "$SCRIPT" \
   --start YYYY-MM-DD --end YYYY-MM-DD --match "<term>" \
   --all-codex-homes --format json --output /tmp/codex-locate.json
 ```
-- Omit `--all-codex-homes` for primary `$CODEX_HOME` only (the 3-line header reports `siblings_not_scanned=...`; extra safe profiles can be allowlisted in `~/.config/session-analysis/codex-homes.json`).
-- Uses a read-only-store sidecar index in `~/.cache/session-analysis/index.sqlite` (disable with `--no-cache`); `--with orjson` is optional (falls back to stdlib `json`). Pass `--exclude-session-id <id>` to exclude the current session.
+- Omit `--match` in `--mode locate` for a slim recent sessions list; pass `--regex` for regex matching, `--format text` for compact LLM-readable output, and `--exclude-session-id <id>` for the current session.
+- Omit `--all-codex-homes` for primary `$CODEX_HOME` only (`siblings_not_scanned=...` in stderr; extra safe profiles via `~/.config/session-analysis/codex-homes.json`). Sidecar index lives in `~/.cache/session-analysis/index.sqlite` (`--no-cache` to bypass).
 
 ### 2. Read (paginated user + assistant + shell-arg-free tool outline)
 ```bash
-uv run --no-project --with tzdata -- python "$SCRIPT" \
+uv run --no-project --with tzdata --with orjson -- python "$SCRIPT" \
   --mode read --session-id <id-or-prefix> --all-codex-homes \
   --page 1 --page-size 25 --format json
 ```
-- `--include-tool-outline` is **on by default** (emits file paths and shell executable+subcommand+exit_code only — never raw shell arguments). Pass `--text-only` to omit tool outlines, or `--match "<term>"` to filter inside a session.
-- Without `--output`, stdout is pure JSON (`json.loads(stdout)` works) and the 3-line summary + `NEXT:` command print to stderr.
+- `--include-tool-outline` is **on by default** (paths + executable/subcommand/exit_code only; `--text-only` omits tool outlines). Ergonomics: `--format text`, `--tail N`, `--kinds user|assistant|tool`, and `--match "<term>"` (with `--regex`).
+- Without `--output`, stdout is pure JSON (or compact text with `--format text`) and the 3-line summary + `NEXT:` command print to stderr.
 
 ### 3. Evidence (full T0-fenced index, Markdown or JSON)
 ```bash
-uv run --no-project --with tzdata -- python "$SCRIPT" \
+uv run --no-project --with tzdata --with orjson -- python "$SCRIPT" \
   --mode evidence --scope local --start YYYY-MM-DD --end YYYY-MM-DD \
   --format markdown --output /tmp/codex-evidence.md
 ```
-- Evidence mode defaults to `--schema 2.2` (use `--schema 3.0` for the unified envelope; `--mode locate` defaults to `3.0`). On Windows, quote paths and run the same `uv run --no-project --with tzdata -- python ...` command in PowerShell.
+- Evidence mode defaults to `--schema 2.2` (use `--schema 3.0` for the unified envelope; `--mode locate` defaults to `3.0`). On Windows, quote paths and run the same `uv run --no-project --with tzdata --with orjson -- python ...` command in PowerShell.
 
 ## Cold Archive (>30d, `.jsonl.zst`) — Always Included Automatically
 - Older rollouts (`>30d`) are archived losslessly under `~/.local/share/session-archive/codex/<home>/` as `.jsonl.zst` (SHA-256 verified, never deleted).

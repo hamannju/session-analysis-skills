@@ -27,7 +27,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .redaction import has_no_cloud_sentinel, is_blocked_file_path, is_blocked_store_path
+from .redaction import (
+    has_no_cloud_sentinel,
+    is_blocked_or_sentinel_path,
+    is_blocked_store_path,
+)
 
 try:
     from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
@@ -46,6 +50,124 @@ ARCHIVE_SCHEMA_VERSION = 1
 
 class ZstdUnavailableError(OSError):
     """Raised when a `.zst` archive must be read/written but no Zstd backend is installed."""
+
+
+class ArchiveCorruptError(OSError):
+    """Raised when a `.zst` or `.tar.zst` archive is corrupt, truncated, or unreadable."""
+
+
+def _decompression_error_types() -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = [EOFError, tarfile.TarError]
+    if _stdlib_zstd is not None and hasattr(_stdlib_zstd, "ZstdError"):
+        types.append(_stdlib_zstd.ZstdError)
+    if _py_zstd is not None and hasattr(_py_zstd, "ZstdError"):
+        types.append(_py_zstd.ZstdError)
+    return tuple(types)
+
+
+def _prepare_ascii_prefilter_needles(terms: Sequence[str]) -> tuple[bytes, ...] | None:
+    """Return lowercase ASCII byte needles if raw-byte prefiltering is lossless, else None.
+
+    Returns None (meaning callers MUST fall back to full JSON parsing) if any term:
+    - is non-ASCII,
+    - contains JSON/quoting metacharacters (`\\`, `"`, `'`), or
+    - contains `ss` (German `ß` casefolds to `ss` and would be missed by raw ASCII search).
+    """
+    cleaned = [t.strip() for t in terms if t and t.strip()]
+    if not cleaned:
+        return None
+    needles: list[bytes] = []
+    for t in cleaned:
+        if not t.isascii():
+            return None
+        if "\\" in t or '"' in t or "'" in t:
+            return None
+        low = t.lower()
+        if "ss" in low:
+            return None
+        needles.append(low.encode("ascii"))
+    return tuple(needles)
+
+
+class _SafeZstdStream:
+    """Binary stream adapter converting Zstd/EOF/Tar errors into `ArchiveCorruptError`."""
+
+    def __init__(self, inner: Any, path: Path, *, raw_reader: Any = None) -> None:
+        self._inner = inner
+        self._path = path
+        self._raw_reader = raw_reader
+        self.saw_eof = False
+        self._err_types = _decompression_error_types()
+
+    def _wrap_call(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            res = fn(*args, **kwargs)
+        except ArchiveCorruptError:
+            raise
+        except self._err_types as exc:
+            raise ArchiveCorruptError(
+                f"Corrupt or truncated zstd archive {self._path.name}: {exc}"
+            ) from exc
+        if res == b"":
+            self.saw_eof = True
+        return res
+
+    def read(self, size: int = -1) -> bytes:
+        return self._wrap_call(self._inner.read, size)
+
+    def read1(self, size: int = -1) -> bytes:
+        fn = getattr(self._inner, "read1", self._inner.read)
+        return self._wrap_call(fn, size)
+
+    def readinto(self, b: Any) -> int:
+        try:
+            n = self._inner.readinto(b)
+        except ArchiveCorruptError:
+            raise
+        except self._err_types as exc:
+            raise ArchiveCorruptError(
+                f"Corrupt or truncated zstd archive {self._path.name}: {exc}"
+            ) from exc
+        if n == 0:
+            self.saw_eof = True
+        return n
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._wrap_call(self._inner.readline, size)
+
+    def readlines(self, hint: int = -1) -> list[bytes]:
+        try:
+            lines = self._inner.readlines(hint)
+        except ArchiveCorruptError:
+            raise
+        except self._err_types as exc:
+            raise ArchiveCorruptError(
+                f"Corrupt or truncated zstd archive {self._path.name}: {exc}"
+            ) from exc
+        self.saw_eof = True
+        return lines
+
+    def __iter__(self) -> _SafeZstdStream:
+        return self
+
+    def __next__(self) -> bytes:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def close(self) -> None:
+        try:
+            self._inner.close()
+        except ArchiveCorruptError:
+            raise
+        except self._err_types as exc:
+            raise ArchiveCorruptError(
+                f"Corrupt or truncated zstd archive {self._path.name}: {exc}"
+            ) from exc
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 def zstd_backend() -> str:
@@ -145,25 +267,68 @@ def resolve_archive_root(
 
 @contextlib.contextmanager
 def open_zstd_reader(path: Path) -> Iterator[BinaryIO]:
-    """Always open `path` as a Zstd-compressed read-only binary stream regardless of suffix."""
+    """Always open `path` as a Zstd-compressed read-only binary stream regardless of suffix.
+
+    Normalizes all decompression/truncation failures across stdlib, `zstandard`, and CLI
+    backends into `ArchiveCorruptError` (a subclass of `OSError`).
+    """
     backend = zstd_backend()
+    if backend == "none":
+        raise ZstdUnavailableError(
+            f"Cannot read compressed archive {path.name}: install Python 3.14+, `zstandard`, or `zstd` CLI"
+        )
+    st = path.stat()
+    if st.st_size == 0:
+        raise ArchiveCorruptError(f"Empty 0-byte zstd archive {path.name}")
+
+    err_types = _decompression_error_types()
+
     if backend == "stdlib":
         assert _stdlib_zstd is not None
-        with _stdlib_zstd.open(path, mode="rb") as handle:
-            yield handle  # type: ignore[misc]
+        try:
+            with _stdlib_zstd.open(path, mode="rb") as handle:
+                stream = _SafeZstdStream(handle, path)
+                yield stream  # type: ignore[misc]
+        except ArchiveCorruptError:
+            raise
+        except err_types as exc:
+            raise ArchiveCorruptError(
+                f"Corrupt or truncated zstd archive {path.name}: {exc}"
+            ) from exc
         return
 
     if backend == "zstandard":
         assert _py_zstd is not None
         dctx = _py_zstd.ZstdDecompressor()
         raw_fh = path.open("rb")
+        stream: _SafeZstdStream | None = None
+        reader: Any = None
+        body_failed = False
         try:
             reader = dctx.stream_reader(raw_fh, closefd=True)
             buf = io.BufferedReader(reader)
+            stream = _SafeZstdStream(buf, path, raw_reader=reader)
             try:
-                yield buf  # type: ignore[misc]
+                yield stream  # type: ignore[misc]
+            except BaseException:
+                body_failed = True
+                raise
             finally:
-                buf.close()
+                try:
+                    stream.close()
+                except ArchiveCorruptError:
+                    if not body_failed:
+                        raise
+            if not body_failed and stream.saw_eof and hasattr(reader, "eof") and not reader.eof:
+                raise ArchiveCorruptError(
+                    f"Truncated zstd archive {path.name}: stream ended before end-of-frame"
+                )
+        except ArchiveCorruptError:
+            raise
+        except err_types as exc:
+            raise ArchiveCorruptError(
+                f"Corrupt or truncated zstd archive {path.name}: {exc}"
+            ) from exc
         finally:
             if not raw_fh.closed:
                 raw_fh.close()
@@ -180,16 +345,32 @@ def open_zstd_reader(path: Path) -> Iterator[BinaryIO]:
             stderr=subprocess.PIPE,
         )
         assert proc.stdout is not None
+        stream = _SafeZstdStream(proc.stdout, path)
         early_stop = False
+        body_failed = False
         try:
-            yield proc.stdout  # type: ignore[misc]
+            yield stream  # type: ignore[misc]
+        except ArchiveCorruptError:
+            body_failed = True
+            raise
+        except err_types as exc:
+            body_failed = True
+            raise ArchiveCorruptError(
+                f"Corrupt or truncated zstd archive {path.name}: {exc}"
+            ) from exc
+        except BaseException:
+            body_failed = True
+            raise
         finally:
-            try:
-                # Check if stream still had unread bytes (e.g. fast prefix/header stop)
-                leftover = proc.stdout.read(1) if not proc.stdout.closed else b""
-                early_stop = bool(leftover)
-            except (OSError, ValueError):
-                early_stop = True
+            if stream.saw_eof:
+                early_stop = False
+            else:
+                try:
+                    # Check if stream still had unread bytes (e.g. fast prefix/header stop)
+                    leftover = proc.stdout.read(1) if not proc.stdout.closed else b""
+                    early_stop = bool(leftover)
+                except (OSError, ValueError):
+                    early_stop = False
             try:
                 proc.stdout.close()
             except OSError:
@@ -212,14 +393,12 @@ def open_zstd_reader(path: Path) -> Iterator[BinaryIO]:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-            if not early_stop and proc.returncode not in (0, None):
+            if not body_failed and not early_stop and proc.returncode not in (0, None):
                 msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
-                raise OSError(f"zstd decompression failed for {path.name}: {msg or proc.returncode}")
+                raise ArchiveCorruptError(
+                    f"zstd decompression failed for {path.name}: {msg or proc.returncode}"
+                )
         return
-
-    raise ZstdUnavailableError(
-        f"Cannot read compressed archive {path.name}: install Python 3.14+, `zstandard`, or `zstd` CLI"
-    )
 
 
 @contextlib.contextmanager
@@ -323,21 +502,22 @@ def discover_codex_archived_sessions(
         return []
     out: list[Path] = []
     for p in sorted(sub.rglob("*.jsonl.zst")):
-        if p.is_file() and not is_blocked_file_path(p) and not is_blocked_store_path(p):
+        if p.is_file() and not is_blocked_or_sentinel_path(p, stop_at=sub):
             out.append(p)
     return out
 
 
 def discover_agy_archives(archive_root: Path | None) -> dict[str, Path]:
-    """Return `{conversation_id: tar_zst_path}` for archived AGY conversations."""
+    """Return `{conversation_id: tar_zst_path}` for archived AGY conversations (newest month wins)."""
     if archive_root is None:
         return {}
     agy_root = archive_root / "agy"
     if not agy_root.is_dir() or is_blocked_store_path(agy_root) or has_no_cloud_sentinel(agy_root):
         return {}
     found: dict[str, Path] = {}
-    for p in sorted(agy_root.rglob("*.tar.zst")):
-        if not p.is_file() or is_blocked_file_path(p) or is_blocked_store_path(p):
+    # Sort reverse chronologically so `YYYY/MM` newer month archives always win over older ones.
+    for p in sorted(agy_root.rglob("*.tar.zst"), reverse=True):
+        if not p.is_file() or is_blocked_or_sentinel_path(p, stop_at=agy_root):
             continue
         cid = p.name[: -len(".tar.zst")]
         if cid and cid not in found:
@@ -392,8 +572,8 @@ def read_agy_archive_front(
     fallback_artifacts: list[dict[str, Any]] = []
     front_loaded = False
 
-    with open_binary_maybe_zst(tar_zst_path) as zfh:
-        with tarfile.open(fileobj=zfh, mode="r|") as tf:
+    try:
+        with open_binary_maybe_zst(tar_zst_path) as zfh, tarfile.open(fileobj=zfh, mode="r|") as tf:
             for member in tf:
                 if not member.isfile():
                     continue
@@ -442,6 +622,12 @@ def read_agy_archive_front(
                                         "mtime_utc": "",
                                     }
                                 )
+    except ArchiveCorruptError:
+        raise
+    except (tarfile.TarError, EOFError) as exc:
+        raise ArchiveCorruptError(
+            f"Corrupt or truncated tar archive {tar_zst_path.name}: {exc}"
+        ) from exc
 
     raw_artifacts = meta.get("brain_artifacts")
     artifacts = (
@@ -466,8 +652,8 @@ def agy_archive_contains_any_ascii_term(
     terms: Sequence[str],
 ) -> bool:
     """Fast ASCII term pre-check against the front-loaded `transcript.jsonl` of an AGY archive."""
-    cleaned = [t.strip() for t in terms if t and t.strip()]
-    if not cleaned or not all(t.isascii() for t in cleaned):
+    needles = _prepare_ascii_prefilter_needles(terms)
+    if needles is None:
         return True
     try:
         front = read_agy_archive_front(
@@ -481,4 +667,6 @@ def agy_archive_contains_any_ascii_term(
     if not front.transcript_bytes:
         return False
     hay = front.transcript_bytes.lower()
-    return any(t.lower().encode("ascii") in hay for t in cleaned)
+    if b"\\u" in hay:
+        return True
+    return any(needle in hay for needle in needles)

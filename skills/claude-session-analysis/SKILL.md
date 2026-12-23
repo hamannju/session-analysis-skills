@@ -23,24 +23,24 @@ uv run --no-project --with tzdata --with orjson -- python "$SCRIPT" \
   --start YYYY-MM-DD --end YYYY-MM-DD --match "<term>" \
   --format json --output /tmp/claude-locate.json
 ```
-- Follow the `NEXT:` command in the 3-line header into `--mode read`. Sidecar index lives under `~/.cache/session-analysis/index.sqlite` (`--no-cache` to bypass; `--with orjson` optional).
+- Omit `--match` in `--mode locate` for a slim recent sessions list; pass `--regex`, `--format text`, or `--exclude-session-id <id>`. Follow `NEXT:` into `--mode read` (`~/.cache/session-analysis/index.sqlite`; `--no-cache` to bypass).
 
 ### 2. Read (paginated text + shell-arg-free tool outline; direct OR evidence-verified)
 ```bash
 # Direct session read (fastest for ad-hoc deep-dives):
-uv run --no-project --with tzdata -- python "$SCRIPT" \
+uv run --no-project --with tzdata --with orjson -- python "$SCRIPT" \
   --mode read --session-id <uuid-or-prefix> --offset 0 --limit 30 --format json
 
 # Hash-verified read against an evidence snapshot (tolerates live appends):
-uv run --no-project --with tzdata -- python "$SCRIPT" \
+uv run --no-project --with tzdata --with orjson -- python "$SCRIPT" \
   --mode read --evidence /tmp/claude-evidence.json --session-id <uuid> --format json
 ```
-- `--include-tool-outline` is **on by default** (shell-arg-ban enforced; opt out with `--text-only`). Filter subagents/workflow agents via `--agent-id main|<id>|wf/<wf_id>/<id>` and intra-session terms via `--match "<term>"`.
+- `--include-tool-outline` is **on by default** (shell-arg-ban enforced; opt out with `--text-only`). Ergonomics: `--format text`, `--tail N`, `--kinds user|assistant|tool`, `--agent-id main|<id>|wf/<wf_id>/<id>`, and `--match "<term>"` (with `--regex`).
 - Legacy `read_claude_evidence.py` remains available as a compatible wrapper.
 
 ### 3. Evidence (full T0-fenced turn index & coverage)
 ```bash
-uv run --no-project --with tzdata -- python "$SCRIPT" \
+uv run --no-project --with tzdata --with orjson -- python "$SCRIPT" \
   --mode evidence --scope project --project-root /path/to/repo \
   --start YYYY-MM-DD --end YYYY-MM-DD --format json --output /tmp/claude-evidence.json
 ```

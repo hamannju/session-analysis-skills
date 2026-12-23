@@ -9,14 +9,17 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -24,23 +27,32 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from _common import (  # noqa: E402
+    ArchiveCorruptError,
+    CachedFileEntry,
     SidecarIndexCache,
     atomic_write_text,
     bounded_map,
     build_pagination,
     build_summary_lines,
+    compile_match_predicate,
     compute_bundle_sha256,
     discover_codex_archived_sessions,
     discover_codex_homes,
     emit_cli_output,
     file_contains_any_ascii_term,
     format_iso_utc,
+    format_locate_text,
+    format_read_records_text,
+    has_no_cloud_sentinel,
+    is_blocked_or_sentinel_path,
     is_blocked_store_path,
     is_zst_path,
     loads_json,
+    normalize_record_kind,
     open_binary_maybe_zst,
     open_sqlite_readonly,
     parse_iso_timestamp,
+    parse_kinds_filter,
     redact_record_text,
     redact_text,
     resolve_archive_root,
@@ -61,6 +73,10 @@ COLLECTOR_VERSION = "3.1.0"
 SCRIPT_PATH = Path(__file__).resolve()
 SOURCE_NAMES = ("history", "sessions", "rollout_summaries", "git", "notes")
 TASK_HISTORY_PRELUDE_SECONDS = 5
+LOCATOR_MAX_TASKS_PER_CANDIDATE = 8
+LOCATOR_MAX_CANDIDATES = 50
+LOCATOR_MAX_MATCHLESS_CANDIDATES = 25
+CACHE_MAX_TASKS_BRIEF = 32
 LOCATE_FAST_SKIP_MARKERS: tuple[bytes, ...] = (
     b'"type":"function_call_output"',
     b'"type": "function_call_output"',
@@ -93,6 +109,18 @@ READ_FAST_SKIP_MARKERS: tuple[bytes, ...] = (
     b'"type":"reasoning"',
     b'"type": "reasoning"',
 )
+_LOCATE_UNCONDITIONAL_SKIP_RE = re.compile(
+    rb'"type"\s*:\s*"(?:function_call_output|custom_tool_call_output|item_completed|compacted|token_usage_record|token_count|world_state)"'
+)
+_READ_UNCONDITIONAL_SKIP_RE = re.compile(
+    rb'"type"\s*:\s*"(?:item_completed|compacted|token_usage_record|token_count|world_state)"'
+)
+_REASONING_TYPE_RE = re.compile(rb'"type"\s*:\s*"reasoning"')
+_MULTI_BLOCK_KEEP_RE = re.compile(
+    rb'"type"\s*:\s*"(?:message|agent_message|user_message|output_text|input_text|text)"|"output_text"\s*:'
+)
+_FAST_TS_BYTES_RE = re.compile(rb'"timestamp"\s*:\s*"([^"]{10,40})"')
+_CUSTOM_MARKER_REGEX_CACHE: dict[tuple[bytes, ...], re.Pattern[bytes]] = {}
 KNOWN_SESSION_RECORD_TYPES = {
     "compacted",
     "event_msg",
@@ -410,7 +438,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--notes-root", help="Obsidian/Markdown notes root. Defaults to <home>/Obsidian")
     parser.add_argument("--machine", default=platform.node() or "unknown", help="Machine label to include in the evidence pack")
     parser.add_argument("--output", help="Write output to this file instead of stdout")
-    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    parser.add_argument("--format", choices=("markdown", "json", "text"), default="markdown")
     parser.add_argument("--prompt-preview-chars", type=non_negative_int, default=420)
     parser.add_argument(
         "--activity-gap-minutes",
@@ -422,10 +450,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--page-size", type=positive_int, default=None, help="Records per page for --mode read")
     parser.add_argument("--offset", type=non_negative_int, default=None, help="0-based record offset alias for --mode read")
     parser.add_argument("--limit", type=positive_int, default=None, help="Record count limit alias for --mode read")
+    parser.add_argument(
+        "--tail",
+        type=positive_int,
+        default=None,
+        help="Return the last N matching records in --mode read",
+    )
+    parser.add_argument(
+        "--kinds",
+        action="append",
+        default=[],
+        help="Filter --mode read record kinds (repeatable/comma-separated: user,assistant,tool,error,swarm)",
+    )
+    parser.add_argument(
+        "--regex",
+        action="store_true",
+        help="Interpret --match patterns as case-insensitive regular expressions in --mode read",
+    )
     parser.add_argument("--no-cache", action="store_true", help="Disable the read-only sidecar metadata index cache")
     parser.add_argument("--cache-path", default=None, help="Override path to the read-only sidecar SQLite index")
     parser.add_argument("--archive-dir", default=None, help="Override cold-archive directory (default ~/.local/share/session-archive)")
     parser.add_argument("--no-archive", action="store_true", help="Disable reading compressed cold-archive (.jsonl.zst) sessions")
+    parser.add_argument("--no-git", action="store_true", help="Disable git repository scanning and git subprocesses")
     parser.add_argument(
         "--include-tool-outline",
         dest="include_tool_outline",
@@ -459,8 +505,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.page = (args.offset // args.page_size) + 1
     if args.page is None:
         args.page = 1
-    if args.mode == "locate" and not any(term.strip() for term in args.match):
-        parser.error("--mode locate requires at least one non-empty --match")
+    try:
+        parse_kinds_filter(args.kinds)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.regex and any(term.strip() for term in args.match):
+        try:
+            compile_match_predicate(args.match, use_regex=True)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if (
+        args.mode == "locate"
+        and not any(term.strip() for term in args.match)
+        and not (args.start or args.end)
+    ):
+        parser.error("--mode locate requires at least one non-empty --match or an explicit --start/--end window")
     if args.mode == "read" and not (args.session_id or any(term.strip() for term in args.match)):
         parser.error("--mode read requires --session-id (or at least one --match term)")
     return args
@@ -541,18 +600,88 @@ def unknown_record_type_label(value: Any) -> str:
     return "<non_identifier>"
 
 
+@dataclass
+class _ScanSkipTracker:
+    skipped_count: int = 0
+    malformed_count: int = 0
+    ts_missing_on_skip: bool = False
+    io_error: bool = False
+    min_ts: datetime | None = None
+    max_ts: datetime | None = None
+
+    def observe_ts(self, ts: datetime) -> None:
+        if self.min_ts is None or ts < self.min_ts:
+            self.min_ts = ts
+        if self.max_ts is None or ts > self.max_ts:
+            self.max_ts = ts
+
+
+def _fail_exit(message: str, code: int = 2) -> NoReturn:
+    sys.stderr.write(message.rstrip("\n") + "\n")
+    raise SystemExit(code)
+
+
+def _extract_fast_line_ts(raw: bytes, head: bytes) -> datetime | None:
+    m = _FAST_TS_BYTES_RE.search(head)
+    if m is None and len(raw) > len(head):
+        m = _FAST_TS_BYTES_RE.search(raw[-256:])
+    if m is None:
+        return None
+    try:
+        return parse_event_ts(m.group(1).decode("ascii"))
+    except UnicodeDecodeError:
+        return None
+
+
+def _should_fast_skip_line(
+    raw: bytes,
+    head: bytes,
+    fast_skip_markers: tuple[bytes, ...],
+) -> bool:
+    """Return True only when `raw` is provably a non-searchable skippable record.
+
+    Never drops multi-block assistant messages combining `reasoning` + `output_text`/`text`.
+    """
+    if fast_skip_markers is LOCATE_FAST_SKIP_MARKERS or fast_skip_markers == LOCATE_FAST_SKIP_MARKERS:
+        if _LOCATE_UNCONDITIONAL_SKIP_RE.search(head):
+            return not _MULTI_BLOCK_KEEP_RE.search(head)
+        if _REASONING_TYPE_RE.search(head):
+            return not _MULTI_BLOCK_KEEP_RE.search(raw)
+        return False
+    if fast_skip_markers is READ_FAST_SKIP_MARKERS or fast_skip_markers == READ_FAST_SKIP_MARKERS:
+        if _READ_UNCONDITIONAL_SKIP_RE.search(head):
+            return not _MULTI_BLOCK_KEEP_RE.search(head)
+        if _REASONING_TYPE_RE.search(head):
+            return not _MULTI_BLOCK_KEEP_RE.search(raw)
+        return False
+    compiled = _CUSTOM_MARKER_REGEX_CACHE.get(fast_skip_markers)
+    if compiled is None:
+        compiled = re.compile(b"|".join(re.escape(m) for m in fast_skip_markers))
+        _CUSTOM_MARKER_REGEX_CACHE[fast_skip_markers] = compiled
+    if not compiled.search(head):
+        return False
+    return not (_REASONING_TYPE_RE.search(head) and _MULTI_BLOCK_KEEP_RE.search(raw))
+
+
 def iter_jsonl_with_ts(
     path: Path,
     diagnostics: CollectorDiagnostics | None = None,
     source: str = "sessions",
     *,
     fast_skip_markers: tuple[bytes, ...] = (),
+    stop_at: Path | None = None,
+    include_line_no: bool = False,
+    skip_tracker: _ScanSkipTracker | None = None,
 ) -> Any:
-    """Stream a JSONL file as `(obj, parsed_ts)` using `loads_json` (`orjson` when installed).
+    """Stream a JSONL file as `(obj, parsed_ts)` (or `(line_no, obj, parsed_ts)`).
 
-    Parses each record's timestamp at most once and optionally byte-skips high-volume
-    non-locator record types before JSON decoding.
+    Enforces Layer-0 `is_blocked_or_sentinel_path` before opening, parses each record's
+    timestamp at most once, byte-skips high-volume non-locator records with a single
+    compiled regex while tracking true timestamp bounds, and catches corrupt `.zst`
+    archives cleanly into diagnostics.
     """
+    if is_blocked_or_sentinel_path(path, stop_at=stop_at):
+        return
     resolved = normalize_path(path)
     source_diagnostic = diagnostics.source(source) if diagnostics else None
     record_diagnostics = False
@@ -566,7 +695,7 @@ def iter_jsonl_with_ts(
         with open_binary_maybe_zst(resolved) as handle:
             if source_diagnostic and record_diagnostics:
                 source_diagnostic.read(resolved)
-            for raw in handle:
+            for physical_line_no, raw in enumerate(handle, 1):
                 raw = raw.strip()
                 if not raw:
                     continue
@@ -574,15 +703,27 @@ def iter_jsonl_with_ts(
                     source_diagnostic.lines_seen += 1
                 if fast_skip_markers:
                     head = raw[:512]
-                    if any(m in head for m in fast_skip_markers) or (
-                        len(raw) > 512 and any(m in raw[-256:] for m in fast_skip_markers)
-                    ):
-                        if source_diagnostic and record_diagnostics:
-                            source_diagnostic.records_read += 1
-                        continue
+                    if _should_fast_skip_line(raw, head, fast_skip_markers):
+                        if skip_tracker is not None:
+                            skipped_ts = _extract_fast_line_ts(raw, head)
+                            if skipped_ts is not None:
+                                skip_tracker.observe_ts(skipped_ts)
+                                skip_tracker.skipped_count += 1
+                                if source_diagnostic and record_diagnostics:
+                                    source_diagnostic.records_read += 1
+                                continue
+                            # No extractable timestamp in head/tail: fall through to JSON parse
+                            # so cached min_ts_utc/max_ts_utc is never narrowed.
+                            skip_tracker.ts_missing_on_skip = True
+                        else:
+                            if source_diagnostic and record_diagnostics:
+                                source_diagnostic.records_read += 1
+                            continue
                 try:
                     obj = loads_json(raw)
                 except (ValueError, UnicodeError):
+                    if skip_tracker is not None:
+                        skip_tracker.malformed_count += 1
                     if source_diagnostic and record_diagnostics:
                         source_diagnostic.malformed_records += 1
                     continue
@@ -610,13 +751,24 @@ def iter_jsonl_with_ts(
                                     and bool(payload["id"])
                                 ):
                                     source_diagnostic.schema_errors += 1
-                    yield obj, ts
-                elif source_diagnostic and record_diagnostics:
-                    source_diagnostic.non_object_records += 1
-    except OSError:
+                    if include_line_no:
+                        yield physical_line_no, obj, ts
+                    else:
+                        yield obj, ts
+                else:
+                    if skip_tracker is not None:
+                        skip_tracker.malformed_count += 1
+                    if source_diagnostic and record_diagnostics:
+                        source_diagnostic.non_object_records += 1
+    except (ArchiveCorruptError, OSError) as exc:
+        if skip_tracker is not None:
+            skip_tracker.io_error = True
         if source_diagnostic and record_diagnostics:
             source_diagnostic.io_errors += 1
-            source_diagnostic.unavailable("one or more source files could not be read")
+            if isinstance(exc, ArchiveCorruptError):
+                source_diagnostic.unavailable(f"corrupt or truncated archive could not be read: {resolved.name}")
+            else:
+                source_diagnostic.unavailable("one or more source files could not be read")
         return
 
 
@@ -671,25 +823,26 @@ def resolve_tool_workdir(value: str, session_cwd: str) -> str | None:
     return str(normalize_path(path))
 
 
-def find_git_root(path: Path) -> Path | None:
-    cmd = ["git", "-C", str(path), "rev-parse", "--show-toplevel"]
-    try:
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=6,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        proc = None
-    if proc and proc.returncode == 0:
-        root = proc.stdout.strip()
-        if root:
-            return normalize_path(Path(root))
+def find_git_root(path: Path, *, allow_subprocess: bool = True) -> Path | None:
+    if allow_subprocess:
+        cmd = ["git", "-C", str(path), "rev-parse", "--show-toplevel"]
+        try:
+            proc = subprocess.run(
+                cmd,
+                check=False,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            proc = None
+        if proc and proc.returncode == 0:
+            root = proc.stdout.strip()
+            if root:
+                return normalize_path(Path(root))
 
     current = normalize_path(path)
     for candidate in (current, *current.parents):
@@ -1284,9 +1437,20 @@ def parse_tool_record(payload: dict[str, Any]) -> dict[str, Any] | None:
             workdirs = object_workdirs(parsed_input)
         elif isinstance(raw_input, str) and name == "exec":
             nested_calls, workdirs, dynamic_workdir = javascript_wrapper_details(raw_input)
-            invocations_estimate = len(nested_calls) or 1
-            invocation_resolved = bool(nested_calls)
-            syntax_dynamic_uncertain = dynamic_workdir
+            if nested_calls:
+                invocations_estimate = len(nested_calls)
+                invocation_resolved = True
+                syntax_dynamic_uncertain = dynamic_workdir
+            elif raw_input.strip():
+                # Codex 0.179+ GPT-6.3-Astra JS-REPL (`store(...)`, `eval(load(...))`, inline JS)
+                # executes directly without nested `tools.<name>(...)` wrapper calls.
+                invocations_estimate = 1
+                invocation_resolved = True
+                syntax_dynamic_uncertain = dynamic_workdir if "tools" in raw_input else False
+            else:
+                invocations_estimate = 1
+                invocation_resolved = False
+                syntax_dynamic_uncertain = True
         elif isinstance(raw_input, str):
             invocation_resolved = True
         else:
@@ -1303,9 +1467,15 @@ def parse_tool_record(payload: dict[str, Any]) -> dict[str, Any] | None:
         and not syntax_dynamic_uncertain
     )
 
+    invocation_kind = (
+        "js_exec"
+        if (record_type == "custom_tool_call" and name == "exec" and isinstance(raw_input, str) and raw_input.strip() and not isinstance(parsed_input, (dict, list)))
+        else record_type
+    )
     return {
         "record_type": record_type,
         "name": name,
+        "invocation_kind": invocation_kind,
         "invocations_estimate": invocations_estimate,
         "workdirs": workdirs,
         "resolved": resolved,
@@ -1367,8 +1537,10 @@ def observe_metrics(
     ) or (
         obj.get("type") == "response_item"
         and isinstance(payload, dict)
-        and payload.get("type") == "message"
-        and payload.get("role") == "assistant"
+        and (
+            payload.get("type") == "agent_message"
+            or (payload.get("type") == "message" and payload.get("role") == "assistant")
+        )
     ):
         metrics.assistant_events += 1
     if not call:
@@ -1409,11 +1581,36 @@ def activity_anchor(
         return ActivityAnchor(ts, "tool_call", tuple(str(item) for item in call["workdirs"]))
     if (
         obj.get("type") == "response_item"
-        and payload.get("type") == "message"
+        and payload.get("type") in {"message", "agent_message"}
         and payload.get("phase") == "final_answer"
     ):
         return ActivityAnchor(ts, "final_answer")
     return None
+
+
+def _extract_agent_message_text(payload: dict[str, Any]) -> str:
+    msg = payload.get("message")
+    if isinstance(msg, str) and msg.strip():
+        return msg.strip()
+    txt = payload.get("text")
+    if isinstance(txt, str) and txt.strip():
+        return txt.strip()
+    return _extract_codex_message_text(payload.get("content")).strip()
+
+
+def _stop_at_for_path(path: Path, codex_home: Path, archive_root: Path | None = None) -> Path | None:
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+        ch_res = codex_home.expanduser().resolve(strict=False)
+        if resolved == ch_res or resolved.is_relative_to(ch_res):
+            return codex_home
+        if archive_root is not None:
+            ar_res = archive_root.expanduser().resolve(strict=False)
+            if resolved == ar_res or resolved.is_relative_to(ar_res):
+                return archive_root
+    except OSError:
+        pass
+    return codex_home
 
 
 def scan_session_file(
@@ -1425,7 +1622,12 @@ def scan_session_file(
     *,
     fast_locate: bool = False,
     cache_out: dict[str, Any] | None = None,
+    stop_at: Path | None = None,
+    home_label: str = "",
+    use_regex: bool = False,
 ) -> SessionInventory | None:
+    if is_blocked_or_sentinel_path(path, stop_at=stop_at):
+        return None
     canonical: dict[str, Any] = {}
     session_meta_records = 0
     invalid_session_meta_records = 0
@@ -1438,13 +1640,30 @@ def scan_session_file(
     saw_record = False
     first_timestamp: datetime | None = None
     last_timestamp: datetime | None = None
-    lowered = _lowered_terms(match_terms)
+    cleaned_terms = tuple(term.strip() for term in match_terms if term and term.strip())
+    lowered = _lowered_terms(cleaned_terms)
+    match_predicate = (
+        compile_match_predicate(cleaned_terms, use_regex=True)
+        if (use_regex and cleaned_terms)
+        else None
+    )
     collect_cache = cache_out is not None
     cache_search_parts: list[str] = []
     cache_workdirs: set[str] = set()
+    suppressed_any = False
+    last_user_text: str | None = None
+    last_assistant_text: str | None = None
+    skip_tracker = _ScanSkipTracker()
 
     skip_markers = LOCATE_FAST_SKIP_MARKERS if fast_locate else ()
-    for obj, ts in iter_jsonl_with_ts(path, diagnostics, "sessions", fast_skip_markers=skip_markers):
+    for obj, ts in iter_jsonl_with_ts(
+        path,
+        diagnostics,
+        "sessions",
+        fast_skip_markers=skip_markers,
+        stop_at=stop_at,
+        skip_tracker=skip_tracker,
+    ):
         saw_record = True
         rec_type = obj.get("type")
         payload = obj.get("payload")
@@ -1483,37 +1702,72 @@ def scan_session_file(
 
         if lowered or collect_cache:
             searchable_values: list[str] = []
+            hit_kind = "session_metadata"
             if rec_type == "session_meta" and isinstance(payload, dict):
                 searchable_values.extend(
                     str(payload.get(key) or "") for key in ("id", "cwd", "forked_from_id")
                 )
-            if event_type == "user_message" and isinstance(payload, dict):
-                msg_val = str(payload.get("message") or "")
+            elif rec_type == "event_msg" and event_type == "user_message" and isinstance(payload, dict):
+                msg_val = str(payload.get("message") or "").strip()
                 if msg_val:
+                    last_user_text = msg_val
                     searchable_values.append(msg_val)
+                    hit_kind = "user_message"
+            elif rec_type == "event_msg" and event_type == "agent_message" and isinstance(payload, dict):
+                msg_val = _extract_agent_message_text(payload)
+                if msg_val and msg_val != last_assistant_text:
+                    last_assistant_text = msg_val
+                    searchable_values.append(msg_val)
+                    hit_kind = "assistant_message"
+            elif rec_type == "response_item" and isinstance(payload, dict):
+                if event_type == "agent_message":
+                    msg_val = _extract_agent_message_text(payload)
+                    if msg_val and msg_val != last_assistant_text:
+                        last_assistant_text = msg_val
+                        searchable_values.append(msg_val)
+                        hit_kind = "assistant_message"
+                elif event_type == "message":
+                    role = str(payload.get("role") or "").lower()
+                    msg_val = _extract_codex_message_text(payload.get("content")).strip()
+                    if role == "user" and msg_val and msg_val != last_user_text:
+                        last_user_text = msg_val
+                        searchable_values.append(msg_val)
+                        hit_kind = "user_message"
+                    elif role == "assistant" and msg_val and msg_val != last_assistant_text:
+                        last_assistant_text = msg_val
+                        searchable_values.append(msg_val)
+                        hit_kind = "assistant_message"
             if call:
                 searchable_values.append(str(call["name"]))
+                if call.get("invocation_kind") == "js_exec":
+                    searchable_values.append("js_exec")
                 wds = [str(item) for item in call["workdirs"]]
                 searchable_values.extend(wds)
                 if collect_cache:
                     cache_workdirs.update(wds)
+                hit_kind = "tool_call"
             if current_task is not None and current_task.turn_id:
                 searchable_values.append(current_task.turn_id)
 
             if collect_cache and searchable_values:
-                cache_search_parts.extend(v for v in searchable_values if v)
+                for v in searchable_values:
+                    if not v:
+                        continue
+                    if not suppressed_any:
+                        is_sup, _ = should_suppress_record(v)
+                        if is_sup:
+                            suppressed_any = True
+                    cache_search_parts.append(v)
 
-            if lowered and matches_lowered_terms(searchable_values, lowered):
+            if lowered and (
+                match_predicate("\n".join(searchable_values))
+                if match_predicate is not None
+                else matches_lowered_terms(searchable_values, lowered)
+            ):
                 locator_hits.append(
                     LocatorHit(
                         ts,
-                        (
-                            "user_message"
-                            if event_type == "user_message"
-                            else "tool_call"
-                            if call
-                            else "session_metadata"
-                        ),
+                        hit_kind,
                         current_task.turn_id if current_task is not None else "",
                     )
                 )
@@ -1537,10 +1791,20 @@ def scan_session_file(
             tasks.append(current_task)
             current_task = None
 
-    if not saw_record:
+    # Combine parsed timestamps with skipped-line timestamps so cached bounds NEVER narrow!
+    true_min_ts = first_timestamp
+    if skip_tracker.min_ts is not None and (true_min_ts is None or skip_tracker.min_ts < true_min_ts):
+        true_min_ts = skip_tracker.min_ts
+    true_max_ts = last_timestamp
+    if skip_tracker.max_ts is not None and (true_max_ts is None or skip_tracker.max_ts > true_max_ts):
+        true_max_ts = skip_tracker.max_ts
+
+    if not saw_record and skip_tracker.skipped_count == 0:
+        if collect_cache and cache_out is not None and skip_tracker.io_error:
+            cache_out["io_error"] = True
         return None
     if current_task is not None:
-        current_task.end = last_timestamp
+        current_task.end = true_max_ts
         tasks.append(current_task)
 
     details = metadata_details(canonical, session_meta_records, invalid_session_meta_records)
@@ -1551,19 +1815,50 @@ def scan_session_file(
         unbound_anchors=unbound_anchors,
         unbound_workdirs=unbound_workdirs,
         locator_hits=locator_hits,
+        codex_home_label=home_label,
         **details,
     )
     if collect_cache and cache_out is not None:
-        cache_out["session_id"] = inv.session_id
-        cache_out["cwd"] = inv.cwd
-        cache_out["min_ts_utc"] = format_iso_utc(first_timestamp) if first_timestamp else ""
-        cache_out["max_ts_utc"] = format_iso_utc(last_timestamp) if last_timestamp else ""
-        cache_out["meta"] = {
-            "parent_session_id": inv.parent_session_id,
-            "forked_from_id": inv.forked_from_id,
-            "workdirs": sorted(cache_workdirs)[:64],
-        }
-        cache_out["search_parts"] = cache_search_parts
+        if skip_tracker.io_error:
+            cache_out["io_error"] = True
+        else:
+            min_ts_str = format_iso_utc(true_min_ts) if true_min_ts else ""
+            max_ts_str = format_iso_utc(true_max_ts) if true_max_ts else ""
+            tasks_brief = [
+                {
+                    "turn_id": t.turn_id,
+                    "start_utc": format_iso_utc(t.start),
+                    "end_utc": format_iso_utc(t.end) if t.end else "",
+                }
+                for t in tasks[:CACHE_MAX_TASKS_BRIEF]
+            ]
+            cache_out["session_id"] = inv.session_id
+            cache_out["cwd"] = inv.cwd
+            cache_out["min_ts_utc"] = min_ts_str
+            cache_out["max_ts_utc"] = max_ts_str
+            cache_out["meta"] = {
+                "cwd": inv.cwd,
+                "first_ts_utc": min_ts_str,
+                "last_ts_utc": max_ts_str,
+                "thread_source": inv.thread_source,
+                "codex_home": home_label,
+                "parent_thread_id": inv.parent_session_id,
+                "parent_session_id": inv.parent_session_id,
+                "forked_from_id": inv.forked_from_id,
+                "agent_path": inv.agent_path,
+                "spawn_depth": inv.spawn_depth,
+                "workdirs": sorted(cache_workdirs)[:64],
+                "workdirs_truncated": len(cache_workdirs) > 64,
+                "tasks_brief": tasks_brief,
+                "tasks_total": len(tasks),
+                "tasks_truncated": len(tasks) > CACHE_MAX_TASKS_BRIEF,
+            }
+            cache_out["search_parts"] = cache_search_parts
+            cache_out["search_truncated"] = bool(
+                suppressed_any
+                or skip_tracker.malformed_count > 0
+                or skip_tracker.ts_missing_on_skip
+            )
     return inv
 
 
@@ -1596,7 +1891,11 @@ def _sqlite_prefilter_rollouts(
                 matched_ids.add(tid)
             if isinstance(raw_path, str) and raw_path:
                 cand = Path(raw_path)
-                if sqlite_path_contained(cand, codex_home) and cand.is_file():
+                if (
+                    sqlite_path_contained(cand, codex_home)
+                    and cand.is_file()
+                    and not is_blocked_or_sentinel_path(cand, stop_at=codex_home)
+                ):
                     selected_paths.add(normalize_path(cand))
 
         # 1-hop parent/child expansion via thread_spawn_edges if table exists.
@@ -1626,7 +1925,11 @@ def _sqlite_prefilter_rollouts(
                     ).fetchall():
                         if isinstance(raw_path, str) and raw_path:
                             cand = Path(raw_path)
-                            if sqlite_path_contained(cand, codex_home) and cand.is_file():
+                            if (
+                                sqlite_path_contained(cand, codex_home)
+                                and cand.is_file()
+                                and not is_blocked_or_sentinel_path(cand, stop_at=codex_home)
+                            ):
                                 selected_paths.add(normalize_path(cand))
     except Exception as exc:
         if diagnostics is not None:
@@ -1647,7 +1950,7 @@ def _history_in_range_session_ids(
 ) -> set[str]:
     """Fast streaming scan of `history.jsonl` for session IDs active inside `[start, end]`."""
     history_path = codex_home / "history.jsonl"
-    if not history_path.is_file():
+    if not history_path.is_file() or is_blocked_or_sentinel_path(history_path, stop_at=codex_home):
         return set()
     ids: set[str] = set()
     lowered = _lowered_terms(match_terms)
@@ -1681,28 +1984,157 @@ def _history_in_range_session_ids(
 def _discover_codex_session_paths(
     codex_home: Path,
     archive_root: Path | None = None,
+    *,
+    include_archive: bool = True,
 ) -> list[Path]:
-    """Return live (`*.jsonl`, in-place `*.jsonl.zst`) + cold-archived Codex sessions, preferring live on overlap."""
+    """Return live (`*.jsonl`, in-place `*.jsonl.zst`) + cold-archived Codex sessions, preferring live on overlap.
+
+    Prunes any subdir matching `is_blocked_store_path` or `.no-cloud-analysis` and verifies
+    `is_blocked_or_sentinel_path` on every concrete file path.
+    """
     sessions_root = codex_home / "sessions"
     by_key: dict[str, Path] = {}
-    if sessions_root.is_dir():
-        for p in sorted(sessions_root.rglob("*.jsonl")):
-            if p.is_file():
-                rel_key = strip_jsonl_suffix(p.relative_to(sessions_root).as_posix())
-                by_key[rel_key] = p
-        for p in sorted(sessions_root.rglob("*.jsonl.zst")):
-            if p.is_file():
-                rel_key = strip_jsonl_suffix(p.relative_to(sessions_root).as_posix())
-                by_key.setdefault(rel_key, p)
-    if archive_root is not None:
+    if sessions_root.is_dir() and not is_blocked_or_sentinel_path(sessions_root, stop_at=codex_home):
+        live_jsonl: list[Path] = []
+        live_zst: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(sessions_root):
+            cur_dir = Path(dirpath)
+            if is_blocked_store_path(cur_dir) or has_no_cloud_sentinel(cur_dir):
+                dirnames[:] = []
+                continue
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not is_blocked_store_path(cur_dir / d)
+                and not has_no_cloud_sentinel(cur_dir / d)
+            )
+            for fname in sorted(filenames):
+                if fname.endswith(".jsonl"):
+                    p = cur_dir / fname
+                    if p.is_file() and not is_blocked_or_sentinel_path(p, stop_at=codex_home):
+                        live_jsonl.append(p)
+                elif fname.endswith(".jsonl.zst"):
+                    p = cur_dir / fname
+                    if p.is_file() and not is_blocked_or_sentinel_path(p, stop_at=codex_home):
+                        live_zst.append(p)
+        for p in live_jsonl:
+            rel_key = strip_jsonl_suffix(p.relative_to(sessions_root).as_posix())
+            by_key[rel_key] = p
+        for p in live_zst:
+            rel_key = strip_jsonl_suffix(p.relative_to(sessions_root).as_posix())
+            by_key.setdefault(rel_key, p)
+    if include_archive and archive_root is not None:
         arch_base = archive_root / "codex" / codex_home.name
         for p in discover_codex_archived_sessions(archive_root, codex_home.name):
+            if is_blocked_or_sentinel_path(p, stop_at=arch_base):
+                continue
             try:
                 rel_key = strip_jsonl_suffix(p.relative_to(arch_base).as_posix())
             except ValueError:
                 rel_key = strip_jsonl_suffix(p.name)
             by_key.setdefault(rel_key, p)
     return sorted(by_key.values(), key=lambda x: str(x))
+
+
+def _inventory_from_cached_entry(
+    path: Path,
+    cached: CachedFileEntry,
+    start: datetime,
+    end: datetime,
+    match_terms: list[str] | tuple[str, ...],
+    home_label: str,
+) -> SessionInventory:
+    """Reconstruct a locator-ready `SessionInventory` from a warm cache entry without reading disk."""
+    meta = cached.meta if isinstance(cached.meta, dict) else {}
+    c_min = parse_event_ts(cached.min_ts_utc or meta.get("first_ts_utc"))
+    c_max = parse_event_ts(cached.max_ts_utc or meta.get("last_ts_utc"))
+    lowered = _lowered_terms(match_terms)
+
+    tasks: list[TaskInventory] = []
+    raw_tasks = meta.get("tasks_brief")
+    if isinstance(raw_tasks, list):
+        for item in raw_tasks:
+            if not isinstance(item, dict):
+                continue
+            t_start = parse_event_ts(item.get("start_utc"))
+            t_end = parse_event_ts(item.get("end_utc"))
+            if t_start is None:
+                continue
+            eff_end = t_end or c_max or t_start
+            if eff_end < start or t_start > end:
+                continue
+            t_metrics = ScopeMetrics(
+                events=1,
+                first_event=max(t_start, start),
+                last_event=min(eff_end, end),
+            )
+            tasks.append(
+                TaskInventory(
+                    turn_id=str(item.get("turn_id") or ""),
+                    start=t_start,
+                    end=t_end,
+                    metrics=t_metrics,
+                )
+            )
+
+    hit_lines: list[str] = []
+    if lowered and cached.search_text:
+        for line in cached.search_text.splitlines():
+            if line and any(term in line.casefold() for term in lowered):
+                hit_lines.append(line)
+
+    hit_ts = c_max or c_min
+    if hit_ts is not None and hit_ts > end:
+        hit_ts = end
+    elif hit_ts is not None and hit_ts < start:
+        hit_ts = start
+
+    default_turn_id = tasks[-1].turn_id if tasks else ""
+    locator_hits: list[LocatorHit] = []
+    for line in hit_lines:
+        low_line = line.casefold()
+        kind = (
+            "session_metadata"
+            if (
+                (cached.session_id and cached.session_id.casefold() == low_line)
+                or (cached.cwd and cached.cwd.casefold() == low_line)
+            )
+            else "message"
+        )
+        locator_hits.append(LocatorHit(hit_ts, kind, default_turn_id))
+
+    metrics = ScopeMetrics(
+        events=max(1, len(tasks), len(locator_hits)),
+        first_event=c_min,
+        last_event=c_max,
+    )
+    raw_workdirs = meta.get("workdirs")
+    workdirs_set = {str(w) for w in raw_workdirs if isinstance(w, str) and w} if isinstance(raw_workdirs, list) else set()
+    metrics.tool_workdirs = set(workdirs_set)
+
+    canonical = {
+        "id": cached.session_id or strip_jsonl_suffix(path.name),
+        "cwd": cached.cwd or str(meta.get("cwd") or ""),
+        "timestamp": cached.min_ts_utc or str(meta.get("first_ts_utc") or ""),
+        "forked_from_id": str(meta.get("forked_from_id") or ""),
+    }
+    return SessionInventory(
+        path=normalize_path(path),
+        canonical=canonical,
+        session_meta_records=1 if cached.session_id else 0,
+        invalid_session_meta_records=0,
+        parent_session_id=str(meta.get("parent_thread_id") or meta.get("parent_session_id") or ""),
+        forked_from_id=str(meta.get("forked_from_id") or ""),
+        thread_source=str(meta.get("thread_source") or ""),
+        agent_path=str(meta.get("agent_path") or ""),
+        spawn_depth=meta.get("spawn_depth"),
+        metrics=metrics,
+        tasks=tasks,
+        unbound_anchors=[],
+        unbound_workdirs=workdirs_set,
+        locator_hits=locator_hits,
+        codex_home_label=str(meta.get("codex_home") or home_label),
+    )
 
 
 def build_session_inventory(
@@ -1718,6 +2150,8 @@ def build_session_inventory(
     cache: SidecarIndexCache | None = None,
     always_scan_session_ids: set[str] | None = None,
     archive_root: Path | None = None,
+    scope_cwd_root: Path | None = None,
+    use_regex: bool = False,
 ) -> SessionScanResult:
     sessions_root = codex_home / "sessions"
     requested = tuple(sorted(session_ids or set()))
@@ -1774,7 +2208,11 @@ def build_session_inventory(
     cached_map = cache.get_many(candidate_paths) if (cache is not None and cache.active) else {}
     must_scan = always_scan_session_ids or set()
     inventories: list[SessionInventory] = []
+    files_read_count = 0
     for path in candidate_paths:
+        stop_root = _stop_at_for_path(path, codex_home, archive_root)
+        if is_blocked_or_sentinel_path(path, stop_at=stop_root):
+            continue
         norm_key = str(normalize_path(path))
         cached = cached_map.get(norm_key)
         if cached is not None and not requested:
@@ -1783,7 +2221,7 @@ def build_session_inventory(
                 c_max = parse_event_ts(cached.max_ts_utc)
                 if c_min is not None and c_max is not None and (c_max < start or c_min > end):
                     continue
-            if fast_locate and match_terms:
+            if fast_locate and match_terms and not use_regex:
                 history_pinned = bool(
                     must_scan
                     and (
@@ -1791,20 +2229,112 @@ def build_session_inventory(
                         or any(mid in strip_jsonl_suffix(path.name) for mid in must_scan)
                     )
                 )
+                m_res = cached.matches_all_or_any(match_terms)
                 if not history_pinned:
-                    m_res = cached.matches_all_or_any(match_terms)
                     if m_res is False:
                         continue
                     if m_res is None and not file_contains_any_ascii_term(path, match_terms):
                         continue
-        elif fast_locate and match_terms and not requested and (cache is None or not cache.active):
+                # Warm locate fast path: answer directly from cached metadata & search_text
+                # without re-decompressing `.jsonl.zst` archives when search_text is exact.
+                if (
+                    (m_res is True or (history_pinned and m_res is False))
+                    and not cached.search_truncated
+                    and isinstance(cached.meta, dict)
+                    and "first_ts_utc" in cached.meta
+                ):
+                    can_answer_from_cache = True
+                    if scope_cwd_root is not None:
+                        meta_cwd = cached.cwd or str(cached.meta.get("cwd") or "")
+                        if meta_cwd and path_is_under(meta_cwd, scope_cwd_root):
+                            can_answer_from_cache = True
+                        elif not cached.meta.get("workdirs_truncated"):
+                            cached_wds = cached.meta.get("workdirs") or []
+                            touches_scope = any(
+                                (resolved_wd := resolve_tool_workdir(str(w), meta_cwd)) is not None
+                                and path_is_under(resolved_wd, scope_cwd_root)
+                                for w in cached_wds
+                                if isinstance(w, str) and w
+                            )
+                            if not touches_scope:
+                                continue
+                            # Cross-project tool workdir match needs task-level binding -> direct scan.
+                            can_answer_from_cache = False
+                        else:
+                            can_answer_from_cache = False
+                    if can_answer_from_cache:
+                        inventories.append(
+                            _inventory_from_cached_entry(
+                                path,
+                                cached,
+                                start,
+                                end,
+                                match_terms,
+                                home_label,
+                            )
+                        )
+                        continue
+            elif (
+                fast_locate
+                and not match_terms
+                and isinstance(cached.meta, dict)
+                and "first_ts_utc" in cached.meta
+            ):
+                c_min = parse_event_ts(cached.min_ts_utc or cached.meta.get("first_ts_utc"))
+                c_max = parse_event_ts(cached.max_ts_utc or cached.meta.get("last_ts_utc"))
+                endpoint_in_window = (
+                    (c_min is not None and start <= c_min <= end)
+                    or (c_max is not None and start <= c_max <= end)
+                )
+                if endpoint_in_window:
+                    can_answer_from_cache = True
+                    if scope_cwd_root is not None:
+                        meta_cwd = cached.cwd or str(cached.meta.get("cwd") or "")
+                        if meta_cwd and path_is_under(meta_cwd, scope_cwd_root):
+                            can_answer_from_cache = True
+                        elif not cached.meta.get("workdirs_truncated"):
+                            cached_wds = cached.meta.get("workdirs") or []
+                            touches_scope = any(
+                                (resolved_wd := resolve_tool_workdir(str(w), meta_cwd)) is not None
+                                and path_is_under(resolved_wd, scope_cwd_root)
+                                for w in cached_wds
+                                if isinstance(w, str) and w
+                            )
+                            if not touches_scope:
+                                continue
+                            can_answer_from_cache = False
+                        else:
+                            can_answer_from_cache = False
+                    if can_answer_from_cache:
+                        inventories.append(
+                            _inventory_from_cached_entry(
+                                path,
+                                cached,
+                                start,
+                                end,
+                                (),
+                                home_label,
+                            )
+                        )
+                        continue
+        elif fast_locate and match_terms and not use_regex and not requested and (cache is None or not cache.active):
             history_pinned = bool(must_scan and any(mid in strip_jsonl_suffix(path.name) for mid in must_scan))
             if not history_pinned and not file_contains_any_ascii_term(path, match_terms):
                 continue
 
+        # Capture stat signature BEFORE reading the rollout file so concurrent appends
+        # never freeze stale metadata under a newer stat signature.
+        stat_sig: tuple[int, int, int] | None = None
         cache_out: dict[str, Any] | None = (
             {} if (cache is not None and cache.active and cached is None) else None
         )
+        if cache_out is not None:
+            try:
+                st = path.stat()
+                stat_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            except OSError:
+                stat_sig = None
+
         inv = scan_session_file(
             path,
             start,
@@ -1813,11 +2343,15 @@ def build_session_inventory(
             match_terms,
             fast_locate=fast_locate,
             cache_out=cache_out,
+            stop_at=stop_root,
+            home_label=home_label,
+            use_regex=use_regex,
         )
         if inv is not None:
+            files_read_count += 1
             inv.codex_home_label = home_label
             inventories.append(inv)
-            if cache is not None and cache_out:
+            if cache is not None and cache_out and not cache_out.get("io_error"):
                 cache.put(
                     path,
                     session_id=str(cache_out.get("session_id") or ""),
@@ -1826,6 +2360,8 @@ def build_session_inventory(
                     cwd=str(cache_out.get("cwd") or ""),
                     meta=cache_out.get("meta") if isinstance(cache_out.get("meta"), dict) else {},
                     search_parts=cache_out.get("search_parts") or [],
+                    search_truncated=bool(cache_out.get("search_truncated")),
+                    stat_sig=stat_sig,
                 )
     if cache is not None and cache.active:
         cache.flush()
@@ -1852,10 +2388,21 @@ def build_session_inventory(
                     if normalize_path(path) in already_read:
                         continue
                     if any(pid in strip_jsonl_suffix(path.name) for pid in missing_parents):
+                        stop_root = _stop_at_for_path(path, codex_home, archive_root)
+                        if is_blocked_or_sentinel_path(path, stop_at=stop_root):
+                            continue
                         inv = scan_session_file(
-                            path, start, end, diagnostics, match_terms, fast_locate=fast_locate
+                            path,
+                            start,
+                            end,
+                            diagnostics,
+                            match_terms,
+                            fast_locate=fast_locate,
+                            stop_at=stop_root,
+                            home_label=home_label,
                         )
                         if inv is not None:
+                            files_read_count += 1
                             inv.codex_home_label = home_label
                             inventories.append(inv)
                             already_read.add(inv.path)
@@ -1873,10 +2420,21 @@ def build_session_inventory(
         for path in all_paths:
             if normalize_path(path) in already_read:
                 continue
+            stop_root = _stop_at_for_path(path, codex_home, archive_root)
+            if is_blocked_or_sentinel_path(path, stop_at=stop_root):
+                continue
             inventory = scan_session_file(
-                path, start, end, diagnostics, match_terms, fast_locate=fast_locate
+                path,
+                start,
+                end,
+                diagnostics,
+                match_terms,
+                fast_locate=fast_locate,
+                stop_at=stop_root,
+                home_label=home_label,
             )
             if inventory is not None:
+                files_read_count += 1
                 inventory.codex_home_label = home_label
                 inventories.append(inventory)
         matching = [
@@ -1890,7 +2448,7 @@ def build_session_inventory(
         strategy,
         requested,
         len(all_paths),
-        len(inventories),
+        files_read_count,
         fallback_used,
     )
 
@@ -1942,26 +2500,56 @@ def collect_history(
     diagnostics: CollectorDiagnostics | None = None,
 ) -> list[dict[str, Any]]:
     history_path = codex_home / "history.jsonl"
+    if is_blocked_or_sentinel_path(history_path, stop_at=codex_home):
+        return []
     entries: list[dict[str, Any]] = []
-    for obj in read_jsonl(history_path, diagnostics, "history"):
-        ts = parse_event_ts(obj.get("ts") or obj.get("timestamp"))
+    lowered = _lowered_terms(match_terms)
+    # O(H + S) memoized index for exact + prefix session matching & window lookup.
+    session_match_cache: dict[str, bool] = {}
+    window_cache: dict[str, list[tuple[datetime, datetime]] | None] = {}
+    _MISSING: Any = object()
+
+    def _matches_allowed_session(sid: str) -> bool:
+        if session_ids is None:
+            return True
+        if sid in session_ids:
+            return True
+        cached_val = session_match_cache.get(sid)
+        if cached_val is not None:
+            return cached_val
+        res = session_matches(sid, session_ids)
+        session_match_cache[sid] = res
+        return res
+
+    def _lookup_window(sid: str) -> list[tuple[datetime, datetime]] | None:
+        assert session_windows is not None
+        if sid in session_windows:
+            return session_windows[sid]
+        cached_win = window_cache.get(sid, _MISSING)
+        if cached_win is not _MISSING:
+            return cached_win
+        matched_win: list[tuple[datetime, datetime]] | None = []
+        for selected_id, windows in session_windows.items():
+            if session_matches(sid, {selected_id}):
+                matched_win = windows
+                break
+        window_cache[sid] = matched_win
+        return matched_win
+
+    for obj, ts in iter_jsonl_with_ts(history_path, diagnostics, "history", stop_at=codex_home):
+        if ts is None:
+            ts = parse_event_ts(obj.get("ts") or obj.get("timestamp"))
         if not in_range(ts, start, end):
             continue
+        assert ts is not None
         text = str(obj.get("text") or obj.get("message") or obj.get("content") or "")
         session_id = str(obj.get("session_id") or "")
-        if session_ids is not None and not session_matches(session_id, session_ids):
+        if not _matches_allowed_session(session_id):
             continue
-        if match_terms and not matches_terms([session_id, text], match_terms):
+        if lowered and not matches_lowered_terms([session_id, text], lowered):
             continue
         if session_windows is not None:
-            matching_window = next(
-                (
-                    windows
-                    for selected_id, windows in session_windows.items()
-                    if session_matches(session_id, {selected_id})
-                ),
-                [],
-            )
+            matching_window = _lookup_window(session_id)
             if matching_window is not None and not any(
                 window_start <= ts <= window_end
                 for window_start, window_end in matching_window
@@ -1972,7 +2560,8 @@ def collect_history(
         secret_context = bool(suppressed_t2 or redaction_hits > 0)
         entries.append(
             {
-                "local_time": ts.astimezone(local_tz).isoformat(timespec="minutes") if ts else "",
+                "local_time": ts.astimezone(local_tz).isoformat(timespec="minutes"),
+                "timestamp_utc": iso_utc(ts),
                 "session": session_id[:8],
                 "session_id": session_id,
                 "codex_home": codex_home.name,
@@ -1995,14 +2584,24 @@ def collect_history_activity_events(
     diagnostics: CollectorDiagnostics | None = None,
 ) -> list[dict[str, Any]]:
     history_path = codex_home / "history.jsonl"
+    if is_blocked_or_sentinel_path(history_path, stop_at=codex_home):
+        return []
     events: list[dict[str, Any]] = []
-    for obj in read_jsonl(history_path, diagnostics, "history"):
-        ts = parse_event_ts(obj.get("ts") or obj.get("timestamp"))
+    match_cache: dict[str, bool] = {}
+    for obj, ts in iter_jsonl_with_ts(history_path, diagnostics, "history", stop_at=codex_home):
+        if ts is None:
+            ts = parse_event_ts(obj.get("ts") or obj.get("timestamp"))
         if not in_range(ts, start, end):
             continue
+        assert ts is not None
         session_id = str(obj.get("session_id") or "")
-        if session_ids is not None and not session_matches(session_id, session_ids):
-            continue
+        if session_ids is not None and session_id not in session_ids:
+            hit = match_cache.get(session_id)
+            if hit is None:
+                hit = session_matches(session_id, session_ids)
+                match_cache[session_id] = hit
+            if not hit:
+                continue
         events.append(
             {
                 "timestamp": iso_utc(ts),
@@ -2190,8 +2789,11 @@ def session_from_selection(
         "session": inventory.session_id[:8],
         "session_id": inventory.session_id,
         "started": start_ts.astimezone(local_tz).isoformat(timespec="minutes") if start_ts else "",
+        "started_utc": iso_utc(start_ts) if start_ts else "",
         "first_event": metrics.first_event.astimezone(local_tz).isoformat(timespec="minutes") if metrics.first_event else "",
         "last_event": metrics.last_event.astimezone(local_tz).isoformat(timespec="minutes") if metrics.last_event else "",
+        "first_event_utc": iso_utc(metrics.first_event) if metrics.first_event else "",
+        "last_event_utc": iso_utc(metrics.last_event) if metrics.last_event else "",
         "cwd": inventory.cwd,
         "events": metrics.events,
         "user_events": metrics.user_events,
@@ -2273,6 +2875,8 @@ def collect_sessions(
 
 def activity_events_from_selections(
     selections: list[SessionSelection],
+    *,
+    allow_git_subprocess: bool = True,
 ) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     git_root_cache: dict[str, Path | None] = {}
@@ -2281,7 +2885,9 @@ def activity_events_from_selections(
         if not path_value:
             return None
         if path_value not in git_root_cache:
-            git_root_cache[path_value] = find_git_root(Path(path_value))
+            git_root_cache[path_value] = find_git_root(
+                Path(path_value), allow_subprocess=allow_git_subprocess
+            )
         return git_root_cache[path_value]
 
     for selection in selections:
@@ -2513,11 +3119,13 @@ def collect_rollout_summaries(
 ) -> list[dict[str, str]]:
     root = codex_home / "memories" / "rollout_summaries"
     results: list[dict[str, str]] = []
-    if not root.exists():
+    if not root.exists() or is_blocked_or_sentinel_path(root, stop_at=codex_home):
         if diagnostics:
             diagnostics.source("rollout_summaries").skip(SOURCE_NOT_PRESENT)
         return results
     for path in sorted(root.glob("*.md")):
+        if is_blocked_or_sentinel_path(path, stop_at=codex_home):
+            continue
         source_diagnostic = diagnostics.source("rollout_summaries") if diagnostics else None
         if source_diagnostic:
             source_diagnostic.consider(path)
@@ -2705,13 +3313,15 @@ def collect_notes(
     required: bool = False,
 ) -> list[dict[str, str]]:
     notes: list[dict[str, str]] = []
-    if not root.exists():
+    if not root.exists() or is_blocked_or_sentinel_path(root, stop_at=root):
         if diagnostics and required:
             diagnostics.source("notes").unavailable("notes source directory does not exist")
         elif diagnostics:
             diagnostics.source("notes").skip(SOURCE_NOT_PRESENT)
         return notes
     for path in sorted(root.rglob("*.md")):
+        if is_blocked_or_sentinel_path(path, stop_at=root):
+            continue
         source_diagnostic = diagnostics.source("notes") if diagnostics else None
         if source_diagnostic:
             source_diagnostic.consider(path)
@@ -2750,7 +3360,12 @@ def collect_notes(
 
 def resolve_scope(args: argparse.Namespace, codex_home: Path, local_tz: ZoneInfo) -> dict[str, Any]:
     cwd = normalize_path(Path(args.cwd))
-    project_root = normalize_path(Path(args.project_root)) if args.project_root else find_git_root(cwd)
+    allow_git_sub = not (args.mode == "locate" or bool(getattr(args, "no_git", False)))
+    project_root = (
+        normalize_path(Path(args.project_root))
+        if args.project_root
+        else find_git_root(cwd, allow_subprocess=allow_git_sub)
+    )
     effective_project_root = project_root or cwd
     now = parse_now(args.now, local_tz)
     end = parse_dt(args.end, local_tz, is_end=True) if args.end else now
@@ -2808,10 +3423,14 @@ def current_script_sha256() -> str:
 
 def enabled_sources(args: argparse.Namespace) -> set[str]:
     if args.sources:
-        return set(args.sources)
-    if args.mode == "locate":
-        return {"history", "sessions", "rollout_summaries"}
-    return set(SOURCE_NAMES)
+        chosen = set(args.sources)
+    elif args.mode == "locate":
+        chosen = {"history", "sessions", "rollout_summaries"}
+    else:
+        chosen = set(SOURCE_NAMES)
+    if getattr(args, "no_git", False):
+        chosen.discard("git")
+    return chosen
 
 
 def selection_locator_hits(selection: SessionSelection) -> list[LocatorHit]:
@@ -2830,72 +3449,163 @@ def build_locator_summary(
     selections: list[SessionSelection],
     history: list[dict[str, Any]],
     sources: set[str],
+    *,
+    matchless: bool = False,
 ) -> dict[str, Any]:
-    history_session_ids = {str(item["session_id"]) for item in history}
+    history_session_ids = (
+        set()
+        if matchless
+        else {str(item["session_id"]) for item in history if item.get("session_id")}
+    )
     candidates: list[dict[str, Any]] = []
     represented_session_ids: set[str] = set()
     for selection in selections:
-        hits = selection_locator_hits(selection)
         inventory = selection.inventory
-        if not hits and not any(
-            session_matches(inventory.session_id, {history_id})
-            for history_id in history_session_ids
-        ):
-            continue
-        represented_session_ids.add(inventory.session_id)
-        task_rows: list[dict[str, Any]] = []
-        for task in inventory.tasks:
-            task_hits = [hit for hit in hits if hit.turn_id == task.turn_id]
-            if not task_hits:
+        if matchless:
+            hits: list[LocatorHit] = []
+            represented_session_ids.add(inventory.session_id)
+            tasks_total = 0
+            tasks_truncated = False
+            capped_tasks: list[dict[str, Any]] = []
+            hit_timestamps: list[datetime] = []
+        else:
+            hits = selection_locator_hits(selection)
+            has_history_match = (
+                inventory.session_id in history_session_ids
+                or any(
+                    session_matches(inventory.session_id, {history_id})
+                    for history_id in history_session_ids
+                )
+            )
+            if not hits and not has_history_match:
                 continue
-            task_rows.append(
+            represented_session_ids.add(inventory.session_id)
+            # Group hits by turn_id in O(H) instead of O(T * H).
+            hits_by_turn: dict[str, list[LocatorHit]] = {}
+            for hit in hits:
+                hits_by_turn.setdefault(hit.turn_id, []).append(hit)
+            task_rows: list[dict[str, Any]] = []
+            for task in inventory.tasks:
+                task_hits = hits_by_turn.get(task.turn_id)
+                if not task_hits:
+                    continue
+                task_rows.append(
+                    {
+                        "turn_id": task.turn_id,
+                        "start_utc": iso_utc(task.start),
+                        "end_utc": iso_utc(task.end) if task.end else "",
+                        "hit_count": len(task_hits),
+                        "hit_kinds": sorted({hit.kind for hit in task_hits}),
+                    }
+                )
+            task_rows.sort(
+                key=lambda row: (row["hit_count"], row["end_utc"] or row["start_utc"]),
+                reverse=True,
+            )
+            tasks_total = len(task_rows)
+            tasks_truncated = tasks_total > LOCATOR_MAX_TASKS_PER_CANDIDATE
+            capped_tasks = task_rows[:LOCATOR_MAX_TASKS_PER_CANDIDATE]
+            hit_timestamps = [hit.timestamp for hit in hits if hit.timestamp is not None]
+        first_ev = inventory.metrics.first_event
+        last_ev = inventory.metrics.last_event
+        if matchless:
+            candidates.append(
                 {
-                    "turn_id": task.turn_id,
-                    "start_utc": iso_utc(task.start),
-                    "end_utc": iso_utc(task.end) if task.end else "",
-                    "hit_count": len(task_hits),
-                    "hit_kinds": sorted({hit.kind for hit in task_hits}),
+                    "session_id": inventory.session_id,
+                    "codex_home": inventory.codex_home_label,
+                    "cwd": sanitize_display_path(inventory.cwd),
+                    "storage": "archived_zst" if is_zst_path(inventory.path) else "live",
+                    "hit_count": 0,
+                    "first_event_utc": iso_utc(first_ev) if first_ev else "",
+                    "last_event_utc": iso_utc(last_ev) if last_ev else "",
+                    "tasks": [],
                 }
             )
-        hit_timestamps = [hit.timestamp for hit in hits if hit.timestamp is not None]
-        candidates.append(
-            {
-                "session_id": inventory.session_id,
-                "cwd": inventory.cwd,
-                "file": str(inventory.path),
-                "storage": "archived_zst" if is_zst_path(inventory.path) else "live",
-                "scope_match": selection.scope_match,
-                "history_binding": selection.history_binding,
-                "hit_count": len(hits),
-                "hit_kinds": sorted({hit.kind for hit in hits}),
-                "last_hit_utc": iso_utc(max(hit_timestamps)) if hit_timestamps else "",
-                "tasks": task_rows,
-            }
-        )
+        else:
+            candidates.append(
+                {
+                    "session_id": inventory.session_id,
+                    "codex_home": inventory.codex_home_label,
+                    "cwd": inventory.cwd,
+                    "file": str(inventory.path),
+                    "storage": "archived_zst" if is_zst_path(inventory.path) else "live",
+                    "scope_match": selection.scope_match,
+                    "history_binding": selection.history_binding,
+                    "hit_count": len(hits),
+                    "hit_kinds": sorted({hit.kind for hit in hits}),
+                    "first_event_utc": iso_utc(first_ev) if first_ev else "",
+                    "last_event_utc": iso_utc(last_ev) if last_ev else "",
+                    "last_hit_utc": iso_utc(max(hit_timestamps)) if hit_timestamps else "",
+                    "tasks_total": tasks_total,
+                    "tasks_truncated": tasks_truncated,
+                    "tasks": capped_tasks,
+                }
+            )
     candidates.sort(
-        key=lambda candidate: (candidate["hit_count"], candidate["last_hit_utc"]),
+        key=lambda candidate: (
+            candidate["hit_count"],
+            candidate.get("last_hit_utc") or candidate["last_event_utc"],
+            candidate["session_id"],
+        ),
         reverse=True,
     )
+    total_session_candidates = len(candidates)
+    # Enforce hard payload budget (<15 KB matchless / <30 KB matched) by capping candidates / tasks.
+    max_candidates = LOCATOR_MAX_MATCHLESS_CANDIDATES if matchless else LOCATOR_MAX_CANDIDATES
+    candidates_truncated = False
+    if len(candidates) > max_candidates:
+        candidates = candidates[:max_candidates]
+        candidates_truncated = True
+    budget_bytes = 9_500 if matchless else 24_000
+    running_bytes = 0
+    trimmed_candidates: list[dict[str, Any]] = []
+    for cand in candidates:
+        cand_size = (
+            len(json.dumps(cand, ensure_ascii=False, indent=2).encode("utf-8")) + 80
+            if matchless
+            else len(json.dumps(cand, ensure_ascii=False).encode("utf-8"))
+        )
+        if trimmed_candidates and running_bytes + cand_size > budget_bytes:
+            # First try shrinking this candidate's tasks list to 2 before dropping candidates.
+            if len(cand["tasks"]) > 2:
+                cand["tasks"] = cand["tasks"][:2]
+                cand["tasks_truncated"] = cand["tasks_total"] > 2
+                cand_size = len(json.dumps(cand, ensure_ascii=False).encode("utf-8"))
+            if running_bytes + cand_size > budget_bytes:
+                candidates_truncated = True
+                break
+        trimmed_candidates.append(cand)
+        running_bytes += cand_size
+    candidates = trimmed_candidates
     for rank, candidate in enumerate(candidates, 1):
         candidate["rank"] = rank
-    history_only_ids = sorted(
-        history_id
-        for history_id in history_session_ids
-        if not any(
-            session_matches(history_id, {represented})
-            for represented in represented_session_ids
+    history_only_ids = (
+        []
+        if matchless
+        else sorted(
+            history_id
+            for history_id in history_session_ids
+            if history_id not in represented_session_ids
+            and not any(
+                session_matches(history_id, {represented})
+                for represented in represented_session_ids
+            )
         )
     )
-    return {
+    result_locator: dict[str, Any] = {
         "query": {
             "term_count": 0,
             "terms_included": False,
             "sources": [name for name in SOURCE_NAMES if name in sources],
         },
-        "candidate_count": len(candidates) + len(history_only_ids),
+        "candidate_count": total_session_candidates + len(history_only_ids),
         "candidates": candidates,
         "history_only_session_ids": history_only_ids,
     }
+    if candidates_truncated:
+        result_locator["candidates_truncated"] = True
+        result_locator["candidates_returned"] = len(candidates)
+    return result_locator
 
 
 def finalize_diagnostics(
@@ -3048,8 +3758,16 @@ def _parse_codex_tool_exit_code(output_text: Any) -> int | None:
     return None
 
 
-def _read_session_meta_fast(path: Path, home_label: str) -> SessionInventory | None:
+def _read_session_meta_fast(
+    path: Path,
+    home_label: str,
+    *,
+    stop_at: Path | None = None,
+    corrupt_out: list[str] | None = None,
+) -> SessionInventory | None:
     """Read `session_meta` from the prefix of a Codex rollout without scanning the entire file."""
+    if is_blocked_or_sentinel_path(path, stop_at=stop_at):
+        return None
     canonical: dict[str, Any] = {}
     meta_count = 0
     invalid_count = 0
@@ -3074,7 +3792,9 @@ def _read_session_meta_fast(path: Path, home_label: str) -> SessionInventory | N
                         canonical = payload
                         break
                     invalid_count += 1
-    except OSError:
+    except (ArchiveCorruptError, OSError) as exc:
+        if corrupt_out is not None:
+            corrupt_out.append(str(exc))
         return None
     if not canonical:
         return None
@@ -3091,6 +3811,55 @@ def _read_session_meta_fast(path: Path, home_label: str) -> SessionInventory | N
     )
 
 
+def _slice_display_text_for_match(
+    clean: str,
+    max_chars: int,
+    lowered: tuple[str, ...],
+    regex_patterns: tuple[re.Pattern[str], ...] = (),
+) -> tuple[str, bool]:
+    """Truncate `clean` to `<= max_chars`, centering a snippet around the match if past `max_chars`."""
+    if len(clean) <= max_chars:
+        return clean, False
+    if not lowered and not regex_patterns:
+        return clean[:max_chars], True
+
+    hit_pos: int | None = None
+    hit_len = 0
+    if regex_patterns:
+        for pat in regex_patterns:
+            m = pat.search(clean)
+            if m is not None and (hit_pos is None or m.start() < hit_pos):
+                hit_pos = m.start()
+                hit_len = max(1, m.end() - m.start())
+    else:
+        low_clean = clean.casefold()
+        for term in lowered:
+            pos = low_clean.find(term)
+            if pos != -1 and (hit_pos is None or pos < hit_pos):
+                hit_pos = pos
+                hit_len = len(term)
+    if hit_pos is None or (hit_pos + hit_len) <= max_chars:
+        return clean[:max_chars], True
+
+    # Center snippet around the match while staying strictly within `max_chars`.
+    half = max(0, (max_chars - hit_len) // 2)
+    win_start = max(0, hit_pos - half)
+    win_end = min(len(clean), win_start + max_chars)
+    win_start = max(0, win_end - max_chars)
+    snippet = clean[win_start:win_end]
+    prefix = "..." if win_start > 0 else ""
+    suffix = "..." if win_end < len(clean) else ""
+    avail = max_chars - len(prefix) - len(suffix)
+    if avail <= 0:
+        return clean[hit_pos : hit_pos + max_chars], True
+    if len(snippet) > avail:
+        # Trim symmetrically around the match position inside `snippet`.
+        rel_hit = hit_pos - win_start
+        inner_start = max(0, min(rel_hit - max(0, (avail - hit_len) // 2), len(snippet) - avail))
+        snippet = snippet[inner_start : inner_start + avail]
+    return f"{prefix}{snippet}{suffix}", True
+
+
 def _read_codex_session_records(
     session_path: Path,
     local_tz: ZoneInfo,
@@ -3098,55 +3867,136 @@ def _read_codex_session_records(
     include_tool_outline: bool,
     max_chars_per_record: int,
     match_terms: list[str] | tuple[str, ...] = (),
+    use_regex: bool = False,
+    kinds_filter: frozenset[str] | None = None,
     page_offset: int | None = None,
     page_limit: int | None = None,
+    tail: int | None = None,
+    diagnostics: CollectorDiagnostics | None = None,
+    stop_at: Path | None = None,
 ) -> tuple[list[dict[str, Any]], int, int, int]:
     """Stream a Codex rollout JSONL into redacted user/assistant/tool-outline records.
 
-    When `match_terms` is empty and `page_offset`/`page_limit` are given, performs lazy
-    3-tier redaction ONLY on the returned page slice (5-10x faster on large sessions).
+    Uses bounded stream-slice pagination (keeping only `[page_offset : page_offset + page_limit]`
+    or `deque(maxlen=tail)` in RAM) and defers `redact_record_text` + `summarize_tool_call` to the
+    retained slice when `match_terms` is empty. When `match_terms` is set, matches against full
+    redacted text BEFORE `max_chars_per_record` truncation and centers snippets around deep matches.
     Returns `(page_or_all_records, total_records, redactions, suppressed)`.
     """
-    raw_records: list[dict[str, Any]] = []
+    if is_blocked_or_sentinel_path(session_path, stop_at=stop_at):
+        return [], 0, 0, 0
+
+    use_tail = tail is not None
+    tail_n = int(tail) if tail is not None else 0
+    tail_buffer: deque[dict[str, Any]] | None = deque(maxlen=tail_n) if use_tail else None
+    page_records: list[dict[str, Any]] = []
     tool_by_call_id: dict[str, dict[str, Any]] = {}
     last_user_text: str | None = None
     last_assistant_text: str | None = None
     redactions = 0
     suppressed = 0
-    lowered = _lowered_terms(match_terms)
-    lazy_slice = (not lowered) and (page_offset is not None) and (page_limit is not None)
+    total_records = 0
+    cleaned_terms = tuple(term.strip() for term in match_terms if term and term.strip())
+    has_match = bool(cleaned_terms)
+    lowered = _lowered_terms(cleaned_terms)
+    match_predicate = (
+        compile_match_predicate(cleaned_terms, use_regex=use_regex)
+        if has_match
+        else None
+    )
+    regex_patterns = (
+        tuple(re.compile(term, re.IGNORECASE) for term in cleaned_terms)
+        if (use_regex and has_match)
+        else ()
+    )
+    has_slice = (not use_tail) and (page_offset is not None) and (page_limit is not None)
+    start_idx = int(page_offset) if has_slice else 0
+    end_idx = (start_idx + int(page_limit)) if has_slice else None
 
-    def _append_text_record(line_no: int, kind: str, ts_utc: str, ts_local: str, text: str) -> None:
-        nonlocal redactions, suppressed
-        if lazy_slice:
-            raw_records.append(
-                {
-                    "line": line_no,
-                    "kind": kind,
-                    "timestamp_utc": ts_utc,
-                    "local_time": ts_local,
-                    "_raw_text": text,
-                }
-            )
+    def _in_slice(idx: int) -> bool:
+        if use_tail:
+            return True
+        return idx >= start_idx and (end_idx is None or idx < end_idx)
+
+    def _kind_allowed(raw_kind: str) -> bool:
+        return kinds_filter is None or normalize_record_kind(raw_kind) in kinds_filter
+
+    def _append_record(rec: dict[str, Any]) -> None:
+        if tail_buffer is not None:
+            if len(tail_buffer) == tail_n and tail_n > 0:
+                evicted = tail_buffer[0]
+                evicted_cid = evicted.get("_call_id")
+                if evicted_cid:
+                    tool_by_call_id.pop(str(evicted_cid), None)
+            tail_buffer.append(rec)
+        else:
+            page_records.append(rec)
+
+    def _handle_text_record(line_no: int, kind: str, ts_utc: str, ts_local: str, text: str) -> None:
+        nonlocal total_records, redactions, suppressed
+        if not _kind_allowed(kind):
             return
+        if not has_match:
+            idx = total_records
+            total_records += 1
+            if _in_slice(idx):
+                _append_record(
+                    {
+                        "line": line_no,
+                        "kind": kind,
+                        "timestamp_utc": ts_utc,
+                        "local_time": ts_local,
+                        "_raw_text": text,
+                    }
+                )
+            return
+        # Match against FULL redacted text BEFORE truncating to `max_chars_per_record`!
         clean, r_cnt, sup_reason = redact_record_text(text)
-        redactions += r_cnt
-        if sup_reason:
-            suppressed += 1
-        raw_records.append(
-            {
+        assert match_predicate is not None
+        if not match_predicate(clean):
+            return
+        idx = total_records
+        total_records += 1
+        if _in_slice(idx):
+            display_text, was_truncated = _slice_display_text_for_match(
+                clean, max_chars_per_record, lowered, regex_patterns=regex_patterns
+            )
+            rec: dict[str, Any] = {
                 "line": line_no,
                 "kind": kind,
                 "timestamp_utc": ts_utc,
                 "local_time": ts_local,
-                "text": clean[:max_chars_per_record],
-                "truncated": len(clean) > max_chars_per_record,
+                "text": display_text,
+                "truncated": was_truncated,
                 "suppression_reason": sup_reason,
             }
-        )
+            if use_tail:
+                rec["_r_cnt"] = r_cnt
+                rec["_sup_hit"] = 1 if sup_reason else 0
+            else:
+                redactions += r_cnt
+                if sup_reason:
+                    suppressed += 1
+            _append_record(rec)
 
-    for line_no, (obj, ts) in enumerate(
-        iter_jsonl_with_ts(session_path, None, "sessions", fast_skip_markers=READ_FAST_SKIP_MARKERS), 1
+    def _summarize_raw_tool(tool_name: str, raw_args: Any, exit_code: int | None = None) -> dict[str, Any]:
+        tool_input: Any = raw_args
+        if isinstance(raw_args, str):
+            try:
+                tool_input = loads_json(raw_args)
+            except (ValueError, UnicodeError):
+                tool_input = raw_args
+        return summarize_tool_call(tool_name, tool_input, exit_code=exit_code)
+
+    allow_tools = include_tool_outline and _kind_allowed("tool")
+
+    for line_no, obj, ts in iter_jsonl_with_ts(
+        session_path,
+        diagnostics,
+        "sessions",
+        fast_skip_markers=READ_FAST_SKIP_MARKERS,
+        stop_at=stop_at,
+        include_line_no=True,
     ):
         rec_type = obj.get("type")
         payload = obj.get("payload")
@@ -3161,12 +4011,12 @@ def _read_codex_session_records(
                 text = str(payload.get("message") or "").strip()
                 if text:
                     last_user_text = text
-                    _append_text_record(line_no, "user", ts_utc, ts_local, text)
+                    _handle_text_record(line_no, "user", ts_utc, ts_local, text)
             elif ev_type == "agent_message":
-                text = str(payload.get("message") or "").strip()
+                text = _extract_agent_message_text(payload)
                 if text:
                     last_assistant_text = text
-                    _append_text_record(line_no, "assistant", ts_utc, ts_local, text)
+                    _handle_text_record(line_no, "assistant", ts_utc, ts_local, text)
         elif rec_type == "response_item":
             p_type = payload.get("type")
             if p_type == "message":
@@ -3174,65 +4024,394 @@ def _read_codex_session_records(
                 text = _extract_codex_message_text(payload.get("content")).strip()
                 if role == "user" and text and text != last_user_text:
                     last_user_text = text
-                    _append_text_record(line_no, "user", ts_utc, ts_local, text)
+                    _handle_text_record(line_no, "user", ts_utc, ts_local, text)
                 elif role == "assistant" and text and text != last_assistant_text:
                     last_assistant_text = text
-                    _append_text_record(line_no, "assistant", ts_utc, ts_local, text)
-            elif include_tool_outline and p_type in {"function_call", "custom_tool_call"}:
+                    _handle_text_record(line_no, "assistant", ts_utc, ts_local, text)
+            elif p_type == "agent_message":
+                text = _extract_agent_message_text(payload)
+                if text and text != last_assistant_text:
+                    last_assistant_text = text
+                    _handle_text_record(line_no, "assistant", ts_utc, ts_local, text)
+            elif allow_tools and p_type in {"function_call", "custom_tool_call"}:
                 tool_name = str(payload.get("name") or "unknown")
                 raw_args = payload.get("arguments") or payload.get("input")
-                tool_input: Any = raw_args
-                if isinstance(raw_args, str):
-                    try:
-                        tool_input = loads_json(raw_args)
-                    except (ValueError, UnicodeError):
-                        tool_input = raw_args
-                outline = summarize_tool_call(tool_name, tool_input)
-                rec = {
-                    "line": line_no,
-                    "kind": "tool",
-                    "timestamp_utc": ts_utc,
-                    "local_time": ts_local,
-                    "tool": outline,
-                }
                 call_id = str(payload.get("call_id") or "")
-                if call_id:
-                    tool_by_call_id[call_id] = outline
-                raw_records.append(rec)
-            elif include_tool_outline and p_type in {"function_call_output", "custom_tool_call_output"}:
+                if not has_match:
+                    idx = total_records
+                    total_records += 1
+                    if _in_slice(idx):
+                        rec = {
+                            "line": line_no,
+                            "kind": "tool",
+                            "timestamp_utc": ts_utc,
+                            "local_time": ts_local,
+                            "_tool_name": tool_name,
+                            "_raw_args": raw_args,
+                            "_exit_code": None,
+                        }
+                        if call_id:
+                            rec["_call_id"] = call_id
+                            tool_by_call_id[call_id] = rec
+                        _append_record(rec)
+                else:
+                    outline = _summarize_raw_tool(tool_name, raw_args)
+                    assert match_predicate is not None
+                    if match_predicate(json.dumps(outline, ensure_ascii=False)):
+                        idx = total_records
+                        total_records += 1
+                        if _in_slice(idx):
+                            rec = {
+                                "line": line_no,
+                                "kind": "tool",
+                                "timestamp_utc": ts_utc,
+                                "local_time": ts_local,
+                                "tool": outline,
+                            }
+                            if call_id:
+                                rec["_call_id"] = call_id
+                                tool_by_call_id[call_id] = outline
+                            _append_record(rec)
+            elif allow_tools and p_type in {"function_call_output", "custom_tool_call_output"}:
                 call_id = str(payload.get("call_id") or "")
                 if call_id and call_id in tool_by_call_id:
                     code = _parse_codex_tool_exit_code(payload.get("output"))
                     if code is not None:
-                        tool_by_call_id[call_id]["exit_code"] = code
+                        target_entry = tool_by_call_id[call_id]
+                        if "_tool_name" in target_entry:
+                            target_entry["_exit_code"] = code
+                        else:
+                            target_entry["exit_code"] = code
 
-    if lowered:
-        filtered: list[dict[str, Any]] = []
-        for rec in raw_records:
-            haystack = [str(rec.get("text") or ""), json.dumps(rec.get("tool") or {}, ensure_ascii=False)]
-            if matches_lowered_terms(haystack, lowered):
-                filtered.append(rec)
-        raw_records = filtered
+    retained: list[dict[str, Any]] = list(tail_buffer) if tail_buffer is not None else page_records
+    finalized: list[dict[str, Any]] = []
+    for rec in retained:
+        rec.pop("_call_id", None)
+        if "_r_cnt" in rec:
+            redactions += int(rec.pop("_r_cnt", 0))
+            suppressed += int(rec.pop("_sup_hit", 0))
+        if "_raw_text" in rec:
+            clean, r_cnt, sup_reason = redact_record_text(rec.pop("_raw_text"))
+            redactions += r_cnt
+            if sup_reason:
+                suppressed += 1
+            rec["text"] = clean[:max_chars_per_record]
+            rec["truncated"] = len(clean) > max_chars_per_record
+            rec["suppression_reason"] = sup_reason
+        elif "_tool_name" in rec:
+            t_name = rec.pop("_tool_name")
+            t_args = rec.pop("_raw_args")
+            t_code = rec.pop("_exit_code")
+            rec["tool"] = _summarize_raw_tool(t_name, t_args, exit_code=t_code)
+        finalized.append(rec)
 
-    total_records = len(raw_records)
-    if page_offset is not None and page_limit is not None:
-        raw_records = raw_records[page_offset : page_offset + page_limit]
+    return finalized, total_records, redactions, suppressed
 
-    if lazy_slice:
-        finalized: list[dict[str, Any]] = []
-        for rec in raw_records:
-            if "_raw_text" in rec:
-                clean, r_cnt, sup_reason = redact_record_text(rec.pop("_raw_text"))
-                redactions += r_cnt
-                if sup_reason:
-                    suppressed += 1
-                rec["text"] = clean[:max_chars_per_record]
-                rec["truncated"] = len(clean) > max_chars_per_record
-                rec["suppression_reason"] = sup_reason
-            finalized.append(rec)
-        raw_records = finalized
 
-    return raw_records, total_records, redactions, suppressed
+def _expand_excluded_session_ids(
+    inventories: list[SessionInventory],
+    excluded_ids: set[str],
+) -> set[str]:
+    """Return transitive closure of `excluded_ids` including spawned child & forked sessions."""
+    if not excluded_ids:
+        return set()
+    effective = set(excluded_ids)
+    changed = True
+    while changed:
+        changed = False
+        for inv in inventories:
+            if session_matches(inv.session_id, effective):
+                continue
+            if (inv.parent_session_id and session_matches(inv.parent_session_id, effective)) or (
+                inv.forked_from_id and session_matches(inv.forked_from_id, effective)
+            ):
+                effective.add(inv.session_id)
+                changed = True
+    return effective
+
+
+def _session_excluded(inventory: SessionInventory, excluded_ids: set[str]) -> bool:
+    if not excluded_ids:
+        return False
+    return (
+        session_matches(inventory.session_id, excluded_ids)
+        or (bool(inventory.parent_session_id) and session_matches(inventory.parent_session_id, excluded_ids))
+        or (bool(inventory.forked_from_id) and session_matches(inventory.forked_from_id, excluded_ids))
+    )
+
+
+def _cache_lookup_codex_session_paths(
+    cache: SidecarIndexCache,
+    target_prefix_low: str,
+    active_homes: list[Path],
+    archive_root: Path | None,
+) -> list[tuple[Path, str, str, Path]]:
+    """Query `SidecarIndexCache` for codex rollout paths whose `session_id` starts with `target_prefix_low`.
+
+    Returns `[(path, session_id, home_label, stop_at_root), ...]` validated against active homes,
+    optional archive root, existence, and Layer-0 privacy firewall.
+    """
+    if not cache.active or cache.conn is None:
+        return []
+    escaped = target_prefix_low.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    try:
+        rows = cache.conn.execute(
+            "SELECT path, session_id FROM file_index "
+            "WHERE harness = ? AND LOWER(session_id) LIKE ? ESCAPE '\\'",
+            ("codex", escaped + "%"),
+        ).fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+
+    allowed_roots: list[tuple[Path, str, Path]] = []
+    for chome in active_homes:
+        res_home = normalize_path(chome)
+        allowed_roots.append((res_home, chome.name, chome))
+        if archive_root is not None:
+            arch_sub = normalize_path(archive_root / "codex" / chome.name)
+            allowed_roots.append((arch_sub, chome.name, archive_root))
+
+    hits: list[tuple[Path, str, str, Path]] = []
+    for raw_path, sid in rows:
+        if not isinstance(raw_path, str) or not isinstance(sid, str) or not sid:
+            continue
+        cand = Path(raw_path)
+        res_cand = normalize_path(cand)
+        matched_root: tuple[str, Path] | None = None
+        for root_res, hlabel, stop_root in allowed_roots:
+            try:
+                if res_cand.is_relative_to(root_res):
+                    matched_root = (hlabel, stop_root)
+                    break
+            except ValueError:
+                continue
+        if matched_root is None:
+            continue
+        hlabel, stop_root = matched_root
+        if not cand.is_file() or is_blocked_or_sentinel_path(cand, stop_at=stop_root):
+            continue
+        hits.append((cand, sid, hlabel, stop_root))
+    return hits
+
+
+def _resolve_read_session_by_id(
+    target_id: str,
+    primary_codex_home: Path,
+    active_homes: list[Path],
+    archive_root: Path | None,
+    args: argparse.Namespace,
+    diagnostics: CollectorDiagnostics,
+) -> tuple[SessionInventory, Path]:
+    """Resolve `--session-id` for `--mode read` cache-first & hot-first with full ambiguity detection.
+
+    Returns `(inventory, stop_at_root)`. Raises exit code 2 on ambiguous prefix or not found.
+    """
+    target_low = target_id.lower()
+    # Map canonical lowercased session_id -> (SessionInventory, stop_at_root, is_live).
+    matches_by_sid: dict[str, tuple[SessionInventory, Path, bool]] = {}
+    checked_paths: set[Path] = set()
+
+    def _register(inv: SessionInventory, stop_root: Path) -> None:
+        sid_low = inv.session_id.lower()
+        is_live = not is_zst_path(inv.path)
+        existing = matches_by_sid.get(sid_low)
+        if existing is None or (is_live and not existing[2]):
+            matches_by_sid[sid_low] = (inv, stop_root, is_live)
+
+    def _probe_path(path: Path, home_label: str, stop_root: Path, *, allow_corrupt_fallback: bool = False) -> None:
+        norm = normalize_path(path)
+        if norm in checked_paths:
+            return
+        checked_paths.add(norm)
+        if is_blocked_or_sentinel_path(path, stop_at=stop_root):
+            return
+        corrupt_errs: list[str] = []
+        inv = _read_session_meta_fast(path, home_label, stop_at=stop_root, corrupt_out=corrupt_errs)
+        if inv is not None:
+            if inv.session_id.lower().startswith(target_low):
+                _register(inv, stop_root)
+            return
+        if allow_corrupt_fallback and corrupt_errs:
+            # Explicit filename match on a corrupt archive: synthesize filename-fallback inventory
+            # so `--mode read` proceeds to `_read_codex_session_records`, records `io_errors=1`
+            # in diagnostics, and returns `status="partial"` cleanly instead of crashing.
+            stem = strip_jsonl_suffix(path.name)
+            fallback_inv = SessionInventory(
+                path=norm,
+                canonical={"id": stem, "cwd": ""},
+                session_meta_records=0,
+                invalid_session_meta_records=0,
+                parent_session_id="",
+                forked_from_id="",
+                thread_source="",
+                agent_path="",
+                spawn_depth=None,
+                metrics=ScopeMetrics(),
+                tasks=[],
+                unbound_anchors=[],
+                unbound_workdirs=set(),
+                locator_hits=[],
+                codex_home_label=home_label,
+            )
+            _register(fallback_inv, stop_root)
+
+    # Step 1: Cache-first lookup (avoids rglobbing 2,085 archived `.jsonl.zst` files!).
+    with SidecarIndexCache(
+        harness="codex",
+        store_root=primary_codex_home,
+        cache_path=Path(args.cache_path) if getattr(args, "cache_path", None) else None,
+        disabled=bool(getattr(args, "no_cache", False)),
+    ) as idx_cache:
+        for cand_path, _sid, hlabel, stop_root in _cache_lookup_codex_session_paths(
+            idx_cache, target_low, active_homes, archive_root
+        ):
+            _probe_path(cand_path, hlabel, stop_root, allow_corrupt_fallback=True)
+
+    # Step 2: Hot directories (`<codex_home>/sessions`) filename fast path BEFORE touching archives.
+    hot_paths_by_home: list[tuple[Path, list[Path]]] = []
+    for chome in active_homes:
+        hot_paths = _discover_codex_session_paths(chome, None, include_archive=False)
+        hot_paths_by_home.append((chome, hot_paths))
+        for path in hot_paths:
+            if target_low in strip_jsonl_suffix(path.name).lower():
+                _probe_path(path, chome.name, chome, allow_corrupt_fallback=True)
+
+    # If exact full session_id matched in cache or hot dir, return immediately without rglobbing archives!
+    if target_low in matches_by_sid:
+        inv, stop_root, _ = matches_by_sid[target_low]
+        return inv, stop_root
+
+    # Early ambiguity exit if cache + hot already matched >1 distinct session IDs.
+    if len(matches_by_sid) > 1:
+        matched_ids = sorted(v[0].session_id for v in matches_by_sid.values())
+        _fail_exit(
+            f"error: session_id_ambiguous: prefix {target_id!r} matched {len(matched_ids)} sessions: "
+            + ", ".join(matched_ids[:10]),
+            code=2,
+        )
+
+    # Step 3: For prefix queries (or cold cache misses), check archived filenames so ambiguity across
+    # hot + archive is ALWAYS detected and archived sessions are always found.
+    archive_paths_by_home: list[tuple[Path, Path, list[Path]]] = []
+    if archive_root is not None:
+        for chome in active_homes:
+            arch_paths = discover_codex_archived_sessions(archive_root, chome.name)
+            archive_paths_by_home.append((chome, archive_root, arch_paths))
+            for path in arch_paths:
+                if target_low in strip_jsonl_suffix(path.name).lower():
+                    _probe_path(path, chome.name, archive_root, allow_corrupt_fallback=True)
+
+    if target_low in matches_by_sid:
+        inv, stop_root, _ = matches_by_sid[target_low]
+        return inv, stop_root
+
+    if len(matches_by_sid) > 1:
+        matched_ids = sorted(v[0].session_id for v in matches_by_sid.values())
+        _fail_exit(
+            f"error: session_id_ambiguous: prefix {target_id!r} matched {len(matched_ids)} sessions: "
+            + ", ".join(matched_ids[:10]),
+            code=2,
+        )
+
+    # Step 4: Fallback Pass 2 prefix meta scan ONLY when filename fast paths found nothing.
+    if not matches_by_sid:
+        for chome, hot_paths in hot_paths_by_home:
+            for path in hot_paths:
+                _probe_path(path, chome.name, chome)
+        for chome, arch_stop, arch_paths in archive_paths_by_home:
+            for path in arch_paths:
+                _probe_path(path, chome.name, arch_stop)
+
+    if target_low in matches_by_sid:
+        inv, stop_root, _ = matches_by_sid[target_low]
+        return inv, stop_root
+
+    if len(matches_by_sid) > 1:
+        matched_ids = sorted(v[0].session_id for v in matches_by_sid.values())
+        _fail_exit(
+            f"error: session_id_ambiguous: prefix {target_id!r} matched {len(matched_ids)} sessions: "
+            + ", ".join(matched_ids[:10]),
+            code=2,
+        )
+
+    if len(matches_by_sid) == 1:
+        inv, stop_root, _ = next(iter(matches_by_sid.values()))
+        return inv, stop_root
+
+    _fail_exit(
+        f"error: session_id_not_found: no Codex session matched session_id={target_id!r} "
+        f"across {[str(h) for h in active_homes]}",
+        code=2,
+    )
+
+
+def _session_matches_project_root_for_read(
+    inventory: SessionInventory,
+    project_root: Path,
+    stop_at: Path | None,
+) -> bool:
+    if inventory.cwd and path_is_under(inventory.cwd, project_root):
+        return True
+    # Also check tool workdirs inside the rollout for cross-project sessions.
+    for obj, _ in iter_jsonl_with_ts(inventory.path, None, "sessions", stop_at=stop_at):
+        if obj.get("type") != "response_item":
+            continue
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        call = parse_tool_record(payload)
+        if not call:
+            continue
+        for wd in call["workdirs"]:
+            resolved_wd = resolve_tool_workdir(wd, inventory.cwd)
+            if resolved_wd and path_is_under(resolved_wd, project_root):
+                return True
+    return False
+
+
+def _format_cli_arg(flag: str, value: str) -> str:
+    return f" {flag} {shlex.quote(value)}"
+
+
+def _build_read_next_command(
+    args: argparse.Namespace,
+    session_id: str,
+    pagination: dict[str, Any],
+    raw_offset: int | None,
+) -> str:
+    parts = [
+        f'uv run --no-project --with tzdata -- python "{SCRIPT_PATH}"',
+        f" --mode read --session-id {shlex.quote(session_id)}",
+    ]
+    if raw_offset is not None:
+        parts.append(f" --offset {pagination['next_offset']} --limit {pagination['limit']}")
+    else:
+        parts.append(f" --page {pagination['page'] + 1} --page-size {pagination['page_size']}")
+    for term in getattr(args, "match", []) or []:
+        if isinstance(term, str) and term.strip():
+            parts.append(_format_cli_arg("--match", term))
+    if getattr(args, "regex", False):
+        parts.append(" --regex")
+    raw_kinds = getattr(args, "kinds", None) or []
+    kinds_parsed = parse_kinds_filter(raw_kinds)
+    if kinds_parsed:
+        parts.append(_format_cli_arg("--kinds", ",".join(sorted(kinds_parsed))))
+    if not bool(getattr(args, "include_tool_outline", True)):
+        parts.append(" --text-only")
+    if getattr(args, "all_codex_homes", False):
+        parts.append(" --all-codex-homes")
+    if getattr(args, "codex_home", None):
+        parts.append(_format_cli_arg("--codex-home", str(args.codex_home)))
+    if getattr(args, "_home_explicit", False) and getattr(args, "home", None):
+        parts.append(_format_cli_arg("--home", str(args.home)))
+    for extra_home in getattr(args, "extra_codex_home", []) or []:
+        if isinstance(extra_home, str) and extra_home.strip():
+            parts.append(_format_cli_arg("--extra-codex-home", extra_home))
+    if getattr(args, "archive_dir", None):
+        parts.append(_format_cli_arg("--archive-dir", str(args.archive_dir)))
+    if getattr(args, "no_archive", False):
+        parts.append(" --no-archive")
+    return "".join(parts)
 
 
 def _resolve_codex_homes_for_args(
@@ -3264,9 +4443,34 @@ def _build_read_payload(
     fw_warnings: list[dict[str, Any]],
     local_tz: ZoneInfo,
 ) -> dict[str, Any]:
+    raw_offset = getattr(args, "offset", None)
+    raw_limit = getattr(args, "limit", None)
+    raw_tail = getattr(args, "tail", None)
+    use_regex = bool(getattr(args, "regex", False))
+    page = int(getattr(args, "page", 1))
+    page_size = int(getattr(args, "page_size", 25))
+    if raw_offset is not None and int(raw_offset) < 0:
+        _fail_exit("error: --offset must be zero or greater", code=2)
+    if raw_limit is not None and int(raw_limit) <= 0:
+        _fail_exit("error: --limit must be one or greater", code=2)
+    if raw_tail is not None and int(raw_tail) <= 0:
+        _fail_exit("error: --tail must be one or greater", code=2)
+    if page <= 0 or page_size <= 0:
+        _fail_exit("error: --page and --page-size must be one or greater", code=2)
+    try:
+        kinds_filter = parse_kinds_filter(getattr(args, "kinds", None))
+    except ValueError as exc:
+        _fail_exit(f"error: {exc}", code=2)
+    if use_regex and any(term.strip() for term in (getattr(args, "match", None) or [])):
+        try:
+            compile_match_predicate(args.match, use_regex=True)
+        except ValueError as exc:
+            _fail_exit(f"error: {exc}", code=2)
+
     diagnostics = CollectorDiagnostics()
     target_id = str(args.session_id or "").strip()
     matched_inventory: SessionInventory | None = None
+    matched_stop_root: Path | None = primary_codex_home
     scan_start = datetime(1970, 1, 1, tzinfo=timezone.utc)
     now_dt = parse_now(args.now, local_tz)
     end_dt = parse_dt(args.end, local_tz, is_end=True) if args.end else now_dt
@@ -3275,6 +4479,19 @@ def _build_read_payload(
         if args.start
         else default_start_for_range(args.default_range, end_dt, local_tz)
     )
+    excluded_ids = {
+        item.strip()
+        for item in getattr(args, "exclude_session_id", [])
+        if isinstance(item, str) and item.strip()
+    }
+    project_root_filter: Path | None = None
+    if args.scope == "project":
+        cwd_norm = normalize_path(Path(args.cwd))
+        project_root_filter = (
+            normalize_path(Path(args.project_root))
+            if args.project_root
+            else (find_git_root(cwd_norm, allow_subprocess=not bool(getattr(args, "no_git", False))) or cwd_norm)
+        )
 
     archive_root = resolve_archive_root(
         store_root=primary_codex_home,
@@ -3284,30 +4501,30 @@ def _build_read_payload(
     )
 
     if target_id:
-        target_low = target_id.lower()
-        # Pass 1: O(N_filenames) fast path across ALL active homes (live + cold archive).
-        for chome in active_homes:
-            for path in _discover_codex_session_paths(chome, archive_root):
-                if target_low in strip_jsonl_suffix(path.name).lower():
-                    inv = _read_session_meta_fast(path, chome.name)
-                    if inv is not None and inv.session_id.lower().startswith(target_low):
-                        matched_inventory = inv
-                        break
-            if matched_inventory is not None:
-                break
-        # Pass 2: fallback prefix meta scan ONLY when filename fast path missed across every home.
-        if matched_inventory is None:
-            for chome in active_homes:
-                for path in _discover_codex_session_paths(chome, archive_root):
-                    inv = _read_session_meta_fast(path, chome.name)
-                    if inv is not None and inv.session_id.lower().startswith(target_low):
-                        matched_inventory = inv
-                        break
-                if matched_inventory is not None:
-                    break
+        matched_inventory, matched_stop_root = _resolve_read_session_by_id(
+            target_id,
+            primary_codex_home,
+            active_homes,
+            archive_root,
+            args,
+            diagnostics,
+        )
+        if _session_excluded(matched_inventory, excluded_ids):
+            _fail_exit(
+                f"error: session_id_excluded: session {matched_inventory.session_id!r} is excluded by --exclude-session-id",
+                code=2,
+            )
+        if project_root_filter is not None and not _session_matches_project_root_for_read(
+            matched_inventory, project_root_filter, matched_stop_root
+        ):
+            _fail_exit(
+                f"error: session_outside_project_root: session {matched_inventory.session_id!r} "
+                f"is outside project root {project_root_filter}",
+                code=2,
+            )
     else:
         enable_pf = should_enable_prefilter(explicit_now=bool(args.now), start_utc=start_dt)
-        best: list[SessionInventory] = []
+        best: list[tuple[SessionInventory, Path]] = []
         with SidecarIndexCache(
             harness="codex",
             store_root=primary_codex_home,
@@ -3326,20 +4543,43 @@ def _build_read_payload(
                     fast_locate=True,
                     cache=idx_cache,
                     archive_root=archive_root,
+                    scope_cwd_root=project_root_filter,
+                    use_regex=use_regex,
                 )
-                best.extend(inv for inv in scan.inventories if inv.locator_hits)
+                for inv in scan.inventories:
+                    if inv.locator_hits:
+                        stop_r = _stop_at_for_path(inv.path, chome, archive_root)
+                        best.append((inv, stop_r or chome))
+        if excluded_ids and best:
+            eff_excluded = _expand_excluded_session_ids([item[0] for item in best], excluded_ids)
+            best = [item for item in best if not _session_excluded(item[0], eff_excluded)]
+        if project_root_filter is not None and best:
+            best = [
+                item
+                for item in best
+                if project_session_selection(item[0], project_root_filter) is not None
+            ]
         if best:
-            best.sort(key=lambda inv: (len(inv.locator_hits), inv.metrics.last_event or scan_start), reverse=True)
-            matched_inventory = best[0]
+            best.sort(
+                key=lambda pair: (len(pair[0].locator_hits), pair[0].metrics.last_event or scan_start),
+                reverse=True,
+            )
+            matched_inventory, matched_stop_root = best[0]
 
     if matched_inventory is None:
-        raise SystemExit(
-            f"error: no Codex session matched session_id={target_id!r} across {[str(h) for h in active_homes]}"
+        _fail_exit(
+            f"error: session_id_not_found: no Codex session matched session_id={target_id!r} "
+            f"across {[str(h) for h in active_homes]}",
+            code=2,
         )
 
-    page = int(getattr(args, "page", 1))
-    page_size = int(getattr(args, "page_size", 25))
-    raw_offset = getattr(args, "offset", None)
+    if is_blocked_or_sentinel_path(matched_inventory.path, stop_at=matched_stop_root):
+        _fail_exit(
+            f"error: session_path_blocked: session {matched_inventory.session_id!r} is blocked by Layer-0 PII/sentinel policy.",
+            code=2,
+        )
+
+    tail_n = int(raw_tail) if raw_tail is not None else None
     offset = int(raw_offset) if raw_offset is not None else (page - 1) * page_size
     page_records, total_records, redactions, suppressed = _read_codex_session_records(
         matched_inventory.path,
@@ -3347,26 +4587,36 @@ def _build_read_payload(
         include_tool_outline=bool(getattr(args, "include_tool_outline", True)),
         max_chars_per_record=int(getattr(args, "max_chars_per_record", 4000)),
         match_terms=args.match,
-        page_offset=offset,
-        page_limit=page_size,
+        use_regex=use_regex,
+        kinds_filter=kinds_filter,
+        page_offset=None if tail_n is not None else offset,
+        page_limit=None if tail_n is not None else page_size,
+        tail=tail_n,
+        diagnostics=diagnostics,
+        stop_at=matched_stop_root,
     )
-    pagination = build_pagination(
-        total_records=total_records,
-        page=page if raw_offset is None else None,
-        page_size=page_size,
-        offset=raw_offset,
-        limit=page_size,
-    )
+    if tail_n is not None:
+        tail_offset = max(0, total_records - tail_n)
+        pagination = build_pagination(
+            total_records=total_records,
+            offset=tail_offset,
+            limit=tail_n,
+        )
+    else:
+        pagination = build_pagination(
+            total_records=total_records,
+            page=page if raw_offset is None else None,
+            page_size=page_size,
+            offset=raw_offset,
+            limit=page_size,
+        )
     page = pagination["page"]
     total_pages = pagination["total_pages"]
 
     next_commands: list[str] = []
     if pagination["has_more"]:
-        all_flag = " --all-codex-homes" if getattr(args, "all_codex_homes", False) else ""
         next_commands.append(
-            f'uv run --no-project --with tzdata -- python "{SCRIPT_PATH}" '
-            f"--mode read --session-id {matched_inventory.session_id} "
-            f"--page {page + 1} --page-size {page_size}{all_flag}"
+            _build_read_next_command(args, matched_inventory.session_id, pagination, raw_offset)
         )
 
     collector_diagnostics = finalize_diagnostics(diagnostics, [])
@@ -3463,7 +4713,8 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
     sources = enabled_sources(args)
     for source_name in SOURCE_NAMES:
         if source_name not in sources:
-            diagnostics.source(source_name).skip("source_filter")
+            skip_reason = "no_git" if (source_name == "git" and getattr(args, "no_git", False)) else "source_filter"
+            diagnostics.source(source_name).skip(skip_reason)
     scope = resolve_scope(args, codex_home, local_tz)
     start = scope["start"]
     end = scope["end"]
@@ -3473,6 +4724,7 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
         for item in getattr(args, "exclude_session_id", [])
         if isinstance(item, str) and item.strip()
     }
+    effective_excluded_ids = set(excluded_ids)
 
     requested_scan_ids = (
         {scope["session_id"]}
@@ -3491,6 +4743,9 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
         archive_dir=getattr(args, "archive_dir", None),
         no_archive=bool(getattr(args, "no_archive", False)),
         home=home if getattr(args, "_home_explicit", False) else None,
+    )
+    scope_cwd_root = (
+        Path(scope["project_root"]) if args.scope == "project" else None
     )
 
     if "sessions" in sources:
@@ -3537,6 +4792,7 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
                     cache=idx_cache,
                     always_scan_session_ids=history_pin_ids,
                     archive_root=archive_root,
+                    scope_cwd_root=scope_cwd_root,
                 )
                 total_available += scan.files_available
                 total_read += scan.files_read
@@ -3547,11 +4803,28 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
                         seen_paths.add(inv.path)
                         combined_inventories.append(inv)
             cache_stats = idx_cache.stats()
+        if args.scope == "session" and args.session_id:
+            req_low = str(args.session_id).strip().lower()
+            distinct_sids = {inv.session_id for inv in combined_inventories}
+            exact_sids = {sid for sid in distinct_sids if sid.lower() == req_low}
+            if len(distinct_sids) > 1 and not exact_sids:
+                _fail_exit(
+                    f"error: session_id_ambiguous: prefix {args.session_id!r} matched {len(distinct_sids)} sessions: "
+                    + ", ".join(sorted(distinct_sids)[:10]),
+                    code=2,
+                )
+            if exact_sids:
+                combined_inventories = [
+                    inv for inv in combined_inventories if inv.session_id.lower() == req_low
+                ]
         if excluded_ids:
+            effective_excluded_ids = _expand_excluded_session_ids(
+                combined_inventories, excluded_ids
+            )
             combined_inventories = [
                 inv
                 for inv in combined_inventories
-                if not session_matches(inv.session_id, excluded_ids)
+                if not _session_excluded(inv, effective_excluded_ids)
             ]
         # Preserve single-home strategy string cleanly when only 1 home was scanned.
         effective_strategy = strategies[0] if len(set(strategies)) == 1 else "multi_home:" + ",".join(sorted(set(strategies)))
@@ -3693,40 +4966,49 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
                     diagnostics=diagnostics,
                 )
             )
-        if excluded_ids:
+        if effective_excluded_ids:
             history = [
                 item
                 for item in history
-                if not session_matches(str(item.get("session_id") or ""), excluded_ids)
+                if not session_matches(str(item.get("session_id") or ""), effective_excluded_ids)
             ]
         history.sort(key=lambda item: str(item.get("local_time") or ""))
     else:
         history = []
 
-    if args.mode == "locate":
-        history_session_ids = {str(item["session_id"]) for item in history}
+    has_match_terms = any(term.strip() for term in args.match)
+    if args.mode == "locate" and has_match_terms:
+        history_session_ids = {str(item["session_id"]) for item in history if item.get("session_id")}
         selected = [
             selection
             for selection in selected
             if selection_locator_hits(selection)
+            or selection.inventory.session_id in history_session_ids
             or any(
                 session_matches(selection.inventory.session_id, {history_id})
                 for history_id in history_session_ids
             )
         ]
-    activity_events = activity_events_from_selections(selected)
-    if not activity_events:
-        activity_events = [
-            {
-                "timestamp": iso_utc(timestamp),
-                "session_id": item["session_id"],
-                "source": "history",
-                "project": "",
-                "cwd": "",
-            }
-            for item in history
-            if (timestamp := parse_event_ts(item["local_time"])) is not None
-        ]
+    schema_ver = getattr(args, "schema", SCHEMA_VERSION)
+    allow_git_sub = not (args.mode == "locate" or bool(getattr(args, "no_git", False)))
+    if schema_ver == "3.0" and args.mode == "locate":
+        activity_events: list[dict[str, Any]] = []
+    else:
+        activity_events = activity_events_from_selections(
+            selected, allow_git_subprocess=allow_git_sub
+        )
+        if not activity_events:
+            activity_events = [
+                {
+                    "timestamp": iso_utc(timestamp),
+                    "session_id": item["session_id"],
+                    "source": "history",
+                    "project": "",
+                    "cwd": "",
+                }
+                for item in history
+                if (timestamp := parse_event_ts(item.get("timestamp_utc") or item["local_time"])) is not None
+            ]
     sessions = [session_from_selection(selection, local_tz) for selection in selected]
     if "rollout_summaries" in sources:
         rollout_summaries: list[dict[str, Any]] = []
@@ -3743,7 +5025,7 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
             )
     else:
         rollout_summaries = []
-    if "git" in sources:
+    if "git" in sources and allow_git_sub:
         git_activity = collect_git(selected_repo_roots, start, end, diagnostics)
         if args.mode == "locate":
             git_activity = {
@@ -3780,7 +5062,11 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
             diagnostics=diagnostics,
             required=bool(args.notes_root),
         )
-    work_time_estimate = estimate_work_time(activity_events, local_tz, args.activity_gap_minutes)
+    work_time_estimate = (
+        {}
+        if (schema_ver == "3.0" and args.mode == "locate")
+        else estimate_work_time(activity_events, local_tz, args.activity_gap_minutes)
+    )
     collector_diagnostics = finalize_diagnostics(diagnostics, sessions)
     unclassified_siblings: list[str] = []
     for w in fw_warnings:
@@ -3799,7 +5085,7 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
         collector_diagnostics["unclassified_siblings"] = unclassified_siblings
     collector_diagnostics["cache"] = cache_stats
     locator = (
-        build_locator_summary(selected, history, sources)
+        build_locator_summary(selected, history, sources, matchless=not has_match_terms)
         if args.mode == "locate"
         else None
     )
@@ -3808,7 +5094,6 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
             [term for term in args.match if term.strip()]
         )
 
-    schema_ver = getattr(args, "schema", SCHEMA_VERSION)
     all_flag = " --all-codex-homes" if getattr(args, "all_codex_homes", False) else ""
     top_ids = (
         [c["session_id"] for c in locator["candidates"][:3]]
@@ -3833,9 +5118,9 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
         "timezone": args.timezone,
         "start_local": start.astimezone(local_tz).isoformat(timespec="minutes"),
         "end_local": end.astimezone(local_tz).isoformat(timespec="minutes"),
-        "start_utc": start.isoformat(timespec="seconds"),
-        "end_utc": end.isoformat(timespec="seconds"),
-        "end_exclusive_utc": (end + timedelta(microseconds=1)).isoformat(timespec="seconds"),
+        "start_utc": iso_utc(start),
+        "end_utc": iso_utc(end),
+        "end_exclusive_utc": iso_utc(end + timedelta(microseconds=1)),
     }
     scope_block = {
         key: value
@@ -3970,10 +5255,13 @@ def emit_locator_markdown(payload: dict[str, Any]) -> None:
     if not locator["candidates"]:
         print("No session-backed candidates found.")
     for candidate in locator["candidates"]:
+        match_reason = (candidate.get("scope_match") or {}).get("reason", "window")
+        hit_kinds = ", ".join(candidate.get("hit_kinds") or ()) or (
+            "window" if locator["query"]["term_count"] == 0 else "history"
+        )
         print(
             f"- #{candidate['rank']} `{candidate['session_id']}`; cwd={candidate['cwd'] or '(unknown)'}; "
-            f"match={candidate['scope_match']['reason']}; hits={candidate['hit_count']} "
-            f"({', '.join(candidate['hit_kinds']) or 'history'})"
+            f"match={match_reason}; hits={candidate['hit_count']} ({hit_kinds})"
         )
         for task in candidate["tasks"]:
             print(
@@ -4158,9 +5446,66 @@ def emit_markdown(payload: dict[str, Any]) -> None:
             print(f"- {item['local_time']}: {item['file']}")
 
 
+def _render_text(payload: dict[str, Any]) -> str:
+    mode = str(payload.get("mode") or "evidence")
+    diag = payload.get("diagnostics") or {}
+    status = str(diag.get("status") or "complete")
+    next_cmds = payload.get("next_commands") or []
+    next_cmd = str(next_cmds[0]) if next_cmds else None
+
+    if mode == "read":
+        session = payload.get("session") or {}
+        adapted_records: list[dict[str, Any]] = []
+        for rec in payload.get("records") or []:
+            if isinstance(rec, dict) and isinstance(rec.get("tool"), dict) and not rec.get("tools"):
+                adapted_records.append({**rec, "tools": [rec["tool"]]})
+            else:
+                adapted_records.append(rec)
+        return format_read_records_text(
+            harness="codex",
+            session_id=str(session.get("session_id") or ""),
+            records=adapted_records,
+            pagination=payload.get("pagination") or {},
+            title=str(session.get("cwd") or ""),
+            status=status,
+            next_command=next_cmd,
+        )
+
+    rng = payload.get("range") or {}
+    window_label = f"{rng.get('start_local', '')}..{rng.get('end_local', '')}"
+
+    if mode == "locate":
+        locator = payload.get("locator") or {}
+        items = list(locator.get("candidates") or [])
+        total_matched = int(locator.get("candidate_count") or len(items))
+        return format_locate_text(
+            harness="codex",
+            items=items,
+            total_matched=total_matched,
+            status=status,
+            window_label=window_label,
+            next_command=next_cmd,
+        )
+
+    sessions = list(payload.get("sessions") or [])
+    rendered = format_locate_text(
+        harness="codex",
+        items=sessions,
+        total_matched=len(sessions),
+        status=status,
+        window_label=window_label,
+        next_command=next_cmd,
+    )
+    if rendered.startswith("[codex|locate|"):
+        rendered = "[codex|evidence|" + rendered[len("[codex|locate|"):]
+    return rendered
+
+
 def _render_output_text(output_format: str, payload: dict[str, Any]) -> str:
     if output_format == "json":
         return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    if output_format == "text":
+        return _render_text(payload)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         emit_markdown(payload)
