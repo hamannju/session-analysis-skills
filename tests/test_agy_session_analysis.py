@@ -74,19 +74,19 @@ def _create_agy_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
     )
     rows = [
         # 1. Interactive TUI in $HOME that DOES touch proj-a -> MUST appear in project=proj-a!
-        ("conv-home-touches-a", "Work on A from HOME", "", 10, ts, json.dumps([f"file://{home}"]), "IDLE", "cli", "", "", 0, ts, 1),
+        ("conv-home-touches-a", "Work on A from HOME", "", 10, ts, json.dumps([home.as_uri()]), "IDLE", "cli", "", "", 0, ts, 1),
         # 2. Interactive TUI in $HOME that ONLY touches proj-b -> MUST NOT leak into project=proj-a!
-        ("conv-home-only-b", "Work on B from HOME", "", 10, ts, json.dumps([f"file://{home}"]), "IDLE", "cli", "", "", 0, ts, 1),
+        ("conv-home-only-b", "Work on B from HOME", "", 10, ts, json.dumps([home.as_uri()]), "IDLE", "cli", "", "", 0, ts, 1),
         # 3. Zero-TS / 0-step IDLE tab stub in history without transcript -> filtered as zero_ts_stub!
-        ("conv-zero-stub", "", "", 0, "0001-01-01T00:00:00Z", json.dumps([f"file://{proj_a}"]), "IDLE", "cli", "", "", 0, "0001-01-01T00:00:00Z", 0),
+        ("conv-zero-stub", "", "", 0, "0001-01-01T00:00:00Z", json.dumps([proj_a.as_uri()]), "IDLE", "cli", "", "", 0, "0001-01-01T00:00:00Z", 0),
         # 4. Top-level non-TUI programmatic run (not in history, agent_name='') -> top_level_non_tui!
-        ("conv-top-non-tui", "Programmatic Run", "", 12, ts, json.dumps([f"file://{proj_a}"]), "IDLE", "api", "", "", 0, ts, 1),
+        ("conv-top-non-tui", "Programmatic Run", "", 12, ts, json.dumps([proj_a.as_uri()]), "IDLE", "api", "", "", 0, ts, 1),
         # 5. Depth-1 subagent & Depth-2 nested subagent of conv-home-touches-a
-        ("conv-sub-d1", "Sub D1", "", 5, ts, json.dumps([f"file://{proj_a}"]), "IDLE", "cli", "research", "conv-home-touches-a", 1, ts, 1),
-        ("conv-sub-d2", "Sub D2", "", 3, ts, json.dumps([f"file://{proj_a}"]), "IDLE", "cli", "self", "conv-sub-d1", 2, ts, 1),
+        ("conv-sub-d1", "Sub D1", "", 5, ts, json.dumps([proj_a.as_uri()]), "IDLE", "cli", "research", "conv-home-touches-a", 1, ts, 1),
+        ("conv-sub-d2", "Sub D2", "", 3, ts, json.dumps([proj_a.as_uri()]), "IDLE", "cli", "self", "conv-sub-d1", 2, ts, 1),
         # 6. Headless batch runs (not in history, agent_name='worker')
-        ("conv-batch-1", "Batch 1", "", 4, ts, json.dumps([f"file://{proj_a}"]), "IDLE", "cli", "worker", "", 0, ts, 1),
-        ("conv-batch-2", "Batch 2", "", 4, ts, json.dumps([f"file://{proj_a}"]), "IDLE", "cli", "worker", "", 0, ts, 1),
+        ("conv-batch-1", "Batch 1", "", 4, ts, json.dumps([proj_a.as_uri()]), "IDLE", "cli", "worker", "", 0, ts, 1),
+        ("conv-batch-2", "Batch 2", "", 4, ts, json.dumps([proj_a.as_uri()]), "IDLE", "cli", "worker", "", 0, ts, 1),
     ]
     con.executemany(
         "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -377,7 +377,7 @@ def _write_agy_tar_zst(
             tf.addfile(ti, io.BytesIO(payload))
 
 
-def test_agy_firewall_sentinel_and_blocked_paths_all_modes(tmp_path: Path) -> None:
+def test_agy_firewall_sentinel_and_blocked_paths_all_modes(tmp_path: Path, make_symlink) -> None:
     agy_home, proj_a, _ = _create_agy_fixture(tmp_path)
 
     # 1. `.no-cloud-analysis` inside one brain/<cid> blocks ONLY that conversation in locate/evidence/read.
@@ -395,13 +395,13 @@ def test_agy_firewall_sentinel_and_blocked_paths_all_modes(tmp_path: Path) -> No
     con = sqlite3.connect(agy_home / "conversation_summaries.db")
     con.execute(
         "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        ("conv-sym-blocked", "Symlink Blocked", "", 5, ts, json.dumps([f"file://{proj_a}"]), "IDLE", "cli", "", "", 0, ts, 1),
+        ("conv-sym-blocked", "Symlink Blocked", "", 5, ts, json.dumps([proj_a.as_uri()]), "IDLE", "cli", "", "", 0, ts, 1),
     )
     con.commit()
     con.close()
     sym_tr = agy_home / "brain" / "conv-sym-blocked" / ".system_generated" / "logs" / "transcript.jsonl"
     sym_tr.parent.mkdir(parents=True)
-    sym_tr.symlink_to(blocked_target)
+    make_symlink(sym_tr, blocked_target)
 
     # Sentinel inside swarm subdir of conv-home-touches-a blocks ONLY swarm board (not transcript).
     (agy_home / "brain" / "conv-home-touches-a" / ".system_generated" / "swarm" / ".no-cloud-analysis").write_text(
@@ -464,7 +464,7 @@ def test_agy_firewall_sentinel_and_blocked_paths_all_modes(tmp_path: Path) -> No
         con = sqlite3.connect(agy_home / "conversation_summaries.db")
         con.execute(
             "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (arch_cid, "Archived Sentinel", "", 5, ts, json.dumps([f"file://{proj_a}"]), "IDLE", "cli", "", "", 0, ts, 1),
+            (arch_cid, "Archived Sentinel", "", 5, ts, json.dumps([proj_a.as_uri()]), "IDLE", "cli", "", "", 0, ts, 1),
         )
         con.commit()
         con.close()
@@ -643,7 +643,7 @@ def test_agy_corrupt_archive_handled_gracefully_per_conversation(tmp_path: Path)
     con = sqlite3.connect(agy_home / "conversation_summaries.db")
     con.execute(
         "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (corrupt_cid, "Corrupt Archive Session", "", 6, ts, json.dumps([f"file://{proj_a}"]), "IDLE", "cli", "", "", 0, ts, 1),
+        (corrupt_cid, "Corrupt Archive Session", "", 6, ts, json.dumps([proj_a.as_uri()]), "IDLE", "cli", "", "", 0, ts, 1),
     )
     con.commit()
     con.close()
@@ -829,7 +829,7 @@ def test_agy_archive_single_decompression_and_swarm_locate_search(
     con = sqlite3.connect(agy_home / "conversation_summaries.db")
     con.execute(
         "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (arch_cid, "Archived Swarm Conv", "", 5, ts, json.dumps([f"file://{proj_a}"]), "IDLE", "cli", "", "", 0, ts, 1),
+        (arch_cid, "Archived Swarm Conv", "", 5, ts, json.dumps([proj_a.as_uri()]), "IDLE", "cli", "", "", 0, ts, 1),
     )
     con.commit()
     con.close()
@@ -905,7 +905,7 @@ def test_agy_read_lazy_tools_pre_truncation_match_and_pagination_next(
     )
     con.execute(
         "INSERT INTO conversation_summaries VALUES (?,?,?,55,?,?, 'IDLE','cli','','',0,?,1)",
-        (cid, "Read Perf Test", "", ts, json.dumps([f"file://{home}"]), ts),
+        (cid, "Read Perf Test", "", ts, json.dumps([home.as_uri()]), ts),
     )
     con.commit()
     con.close()
@@ -1077,7 +1077,7 @@ def test_agy_uncapped_touched_paths_home_flag_and_no_git(tmp_path: Path) -> None
     )
     con.execute(
         "INSERT INTO conversation_summaries VALUES (?,?,?,160,?,?, 'IDLE','cli','','',0,?,1)",
-        (cid, "Many Touched Paths", "", ts, json.dumps([f"file://{home}"]), ts),
+        (cid, "Many Touched Paths", "", ts, json.dumps([home.as_uri()]), ts),
     )
     con.commit()
     con.close()
@@ -1153,9 +1153,9 @@ def test_agy_tier2_suppressed_locate_consistency_and_aborted_empty_stubs(tmp_pat
         "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INT, last_modified_time TEXT, workspace_uris TEXT, status TEXT, source TEXT, agent_name TEXT, parent_conversation_id TEXT, nesting_depth INT, last_user_input_time TEXT, last_user_input_step_index INT)"
     )
     rows = [
-        ("conv-tier2", "Tier2 Mixed Record", "", 4, ts, json.dumps([f"file://{proj}"]), "IDLE", "cli", "", "", 0, ts, 1),
-        ("conv-aborted-1", "Aborted Click 1", "", 1, ts, json.dumps([f"file://{proj}"]), "IDLE", "cli", "", "", 0, ts, 0),
-        ("conv-aborted-2", "Aborted Click 2", "", 2, ts, json.dumps([f"file://{proj}"]), "IDLE", "cli", "", "", 0, ts, 0),
+        ("conv-tier2", "Tier2 Mixed Record", "", 4, ts, json.dumps([proj.as_uri()]), "IDLE", "cli", "", "", 0, ts, 1),
+        ("conv-aborted-1", "Aborted Click 1", "", 1, ts, json.dumps([proj.as_uri()]), "IDLE", "cli", "", "", 0, ts, 0),
+        ("conv-aborted-2", "Aborted Click 2", "", 2, ts, json.dumps([proj.as_uri()]), "IDLE", "cli", "", "", 0, ts, 0),
     ]
     con.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     con.commit()
@@ -1247,7 +1247,7 @@ def test_agy_tier2_suppressed_locate_consistency_and_aborted_empty_stubs(tmp_pat
     con = sqlite3.connect(agy_home / "conversation_summaries.db")
     con.execute(
         "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        ("conv-real-missing", "Lost Transcript", "", 8, ts, json.dumps([f"file://{proj}"]), "IDLE", "cli", "", "", 0, ts, 2),
+        ("conv-real-missing", "Lost Transcript", "", 8, ts, json.dumps([proj.as_uri()]), "IDLE", "cli", "", "", 0, ts, 2),
     )
     con.commit()
     con.close()
@@ -1319,7 +1319,7 @@ def test_agy_format_text_all_modes_and_matchless_locate(tmp_path: Path) -> None:
         ts_ms = int(datetime(2026, 12, 5, 10, i, tzinfo=timezone.utc).timestamp() * 1000)
         con.execute(
             "INSERT INTO conversation_summaries VALUES (?,?,?,6,?,?, 'IDLE','cli','','',0,?,1)",
-            (cid, f"Bulk Session {i:02d}", "", ts_iso, json.dumps([f"file://{proj_bulk}"]), ts_iso),
+            (cid, f"Bulk Session {i:02d}", "", ts_iso, json.dumps([proj_bulk.as_uri()]), ts_iso),
         )
         if i % 2 == 0:
             hist_lines.append(
@@ -1334,11 +1334,11 @@ def test_agy_format_text_all_modes_and_matchless_locate(tmp_path: Path) -> None:
     # Add a subagent and headless batch to ensure matchless locate only lists top-level classes.
     con.execute(
         "INSERT INTO conversation_summaries VALUES (?,?,?,4,?,?, 'IDLE','cli','research','conv-bulk-27',1,?,1)",
-        ("conv-bulk-sub", "Subagent", "", "2026-12-05T10:59:00+00:00", json.dumps([f"file://{proj_bulk}"]), "2026-12-05T10:59:00+00:00"),
+        ("conv-bulk-sub", "Subagent", "", "2026-12-05T10:59:00+00:00", json.dumps([proj_bulk.as_uri()]), "2026-12-05T10:59:00+00:00"),
     )
     con.execute(
         "INSERT INTO conversation_summaries VALUES (?,?,?,4,?,?, 'IDLE','cli','worker','',0,?,1)",
-        ("conv-bulk-batch", "Batch", "", "2026-12-05T10:58:00+00:00", json.dumps([f"file://{proj_bulk}"]), "2026-12-05T10:58:00+00:00"),
+        ("conv-bulk-batch", "Batch", "", "2026-12-05T10:58:00+00:00", json.dumps([proj_bulk.as_uri()]), "2026-12-05T10:58:00+00:00"),
     )
     con.commit()
     con.close()
@@ -1388,7 +1388,7 @@ def test_agy_read_tail_kinds_and_regex(tmp_path: Path) -> None:
     )
     con.execute(
         "INSERT INTO conversation_summaries VALUES (?,?,?,20,?,?, 'IDLE','cli','','',0,?,1)",
-        (cid, "UX Read Session", "", ts, json.dumps([f"file://{home}"]), ts),
+        (cid, "UX Read Session", "", ts, json.dumps([home.as_uri()]), ts),
     )
     con.commit()
     con.close()
@@ -1524,7 +1524,7 @@ def test_agy_read_tail_kinds_and_regex(tmp_path: Path) -> None:
     assert bad_rx.returncode == 2
 
 
-def test_agy_read_artifact_live_archived_security_and_redaction(tmp_path: Path) -> None:
+def test_agy_read_artifact_live_archived_security_and_redaction(tmp_path: Path, make_symlink) -> None:
     agy_home, proj_a, _ = _create_agy_fixture(tmp_path)
     cid = "conv-home-touches-a"
     brain_dir = agy_home / "brain" / cid
@@ -1550,8 +1550,8 @@ def test_agy_read_artifact_live_archived_security_and_redaction(tmp_path: Path) 
     # Symlink escaping brain_dir AND symlink pointing to disallowed .db inside brain_dir.
     outside_md = tmp_path / "outside-secret.md"
     outside_md.write_text("OUTSIDE SECRET\n", encoding="utf-8")
-    (brain_dir / "escape.md").symlink_to(outside_md)
-    (brain_dir / "sneaky.md").symlink_to(brain_dir / "binary.db")
+    make_symlink(brain_dir / "escape.md", outside_md)
+    make_symlink(brain_dir / "sneaky.md", brain_dir / "binary.db")
 
     # 1. Read live top-level artifact in JSON: secret redacted, truncation works with --max-chars!
     art_json = json.loads(
@@ -1691,7 +1691,7 @@ def test_agy_read_artifact_live_archived_security_and_redaction(tmp_path: Path) 
         con = sqlite3.connect(agy_home / "conversation_summaries.db")
         con.execute(
             "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (arch_cid, "Archived Artifact Conv", "", 5, ts, json.dumps([f"file://{proj_a}"]), "IDLE", "cli", "", "", 0, ts, 1),
+            (arch_cid, "Archived Artifact Conv", "", 5, ts, json.dumps([proj_a.as_uri()]), "IDLE", "cli", "", "", 0, ts, 1),
         )
         con.commit()
         con.close()
@@ -1733,3 +1733,79 @@ def test_agy_read_artifact_live_archived_security_and_redaction(tmp_path: Path) 
         assert arch_nested_txt.stderr == ""
         assert "storage=archived_zst" in arch_nested_txt.stdout
         assert "Archived scratch notes." in arch_nested_txt.stdout
+
+
+def test_agy_windows_uri_paths_case_insensitive_scope_and_touched_paths(
+    agy_module,
+    tmp_path: Path,
+) -> None:
+    # 1. `uri_to_path` handles Windows `file:///C:/...`, percent-encoded drive, localhost, malformed `file://C:\...`, UNC & POSIX.
+    assert agy_module.uri_to_path("file:///C:/Users/Alice/repo") == "C:/Users/Alice/repo"
+    assert agy_module.uri_to_path("file:///C%3A/Users/Alice/My%20Repo") == "C:/Users/Alice/My Repo"
+    assert agy_module.uri_to_path("file://localhost/C:/Users/Alice/repo") == "C:/Users/Alice/repo"
+    assert agy_module.uri_to_path(r"file://C:\Users\Alice\repo") == "C:/Users/Alice/repo"
+    assert agy_module.uri_to_path("file://fileserver/share/repo") == "//fileserver/share/repo"
+    assert agy_module.uri_to_path("file:///home/alice/repo") == "/home/alice/repo"
+
+    # 2. `path_is_under` normalizes slashes and compares Windows drive/UNC paths case-insensitively.
+    assert agy_module.path_is_under("C:/Users/Alice/repo/src/main.py", r"c:\users\alice\repo") is True
+    assert agy_module.path_is_under(r"C:\Users\Alice\repo", "c:/users/alice/repo/") is True
+    assert agy_module.path_is_under(r"C:\Users\Alice\repo-other", r"C:\Users\Alice\repo") is False
+    assert agy_module.path_is_under(r"\\FileServer\Share\Proj\a.py", "//fileserver/share/proj") is True
+    assert agy_module.path_is_under("C:/Users/Alice", "C:/") is True
+    assert agy_module.path_is_under("/home/alice/repo/a.py", "/home/alice/repo") is True
+    assert agy_module.path_is_under("/home/alice/repo-2/a.py", "/home/alice/repo") is False
+
+    # 3. `_extract_tool_touched_paths` accepts POSIX, Windows drive, and UNC paths (rejects relative).
+    tc = {
+        "arguments": {
+            "Path": r"C:\Users\Alice\repo\app.py",
+            "DirectoryPath": r"\\fileserver\share\docs",
+            "Cwd": "C:/Users/Alice/repo",
+            "SearchPath": "/opt/tools/bin",
+            "TargetFile": "relative/path.py",
+            "file_path": "C:drive_relative.py",
+        }
+    }
+    extracted = agy_module._extract_tool_touched_paths(tc)
+    assert r"C:\Users\Alice\repo\app.py" in extracted
+    assert r"\\fileserver\share\docs" in extracted
+    assert "C:/Users/Alice/repo" in extracted
+    assert "/opt/tools/bin" in extracted
+    assert "relative/path.py" not in extracted
+    assert "C:drive_relative.py" not in extracted
+
+    # 4. Transcript project-root check recognizes Windows touched paths under `$HOME` ancestor sessions.
+    # Use a non-other-user Windows path (`C:\Work\...`) so Layer-0 other-user home firewall does not filter it.
+    ts = "2026-12-05T10:00:00+00:00"
+    tr = tmp_path / "win_transcript.jsonl"
+    tr.write_text(
+        json.dumps({"type": "USER_INPUT", "created_at": ts, "content": "<USER_REQUEST>Fix win path</USER_REQUEST>"})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": ts,
+                "content": "Edited file.",
+                "tool_calls": [
+                    {"name": "edit_file", "arguments": {"Path": r"C:\Work\Repos\demo\src\lib.py"}},
+                    {"name": "read_file", "arguments": {"Path": r"C:\Users\other_user_account\Repos\demo\secret.py"}},
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    start_utc = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
+    end_utc = datetime(2026, 12, 6, 0, 0, tzinfo=timezone.utc)
+    parsed_match = agy_module.parse_transcript(
+        tr, start_utc, end_utc, None, [], project_root_str="c:/work/repos/demo"
+    )
+    assert parsed_match["touches_project_root"] is True
+    assert "C:/Work/Repos/demo/src/lib.py" in parsed_match["touched_paths"]
+    assert all("other_user_account" not in p for p in parsed_match["touched_paths"])
+
+    parsed_other = agy_module.parse_transcript(
+        tr, start_utc, end_utc, None, [], project_root_str=r"C:\Work\Repos\other"
+    )
+    assert parsed_other["touches_project_root"] is False

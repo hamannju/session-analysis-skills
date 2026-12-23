@@ -22,6 +22,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+import tempfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -256,6 +257,10 @@ def resolve_archive_root(
             resolved_store = store_root.expanduser().resolve(strict=False)
             if not resolved_store.is_relative_to(base_home):
                 return None
+            if home is None:
+                resolved_tmp = Path(tempfile.gettempdir()).resolve(strict=False)
+                if resolved_tmp != base_home and resolved_store.is_relative_to(resolved_tmp):
+                    return None
         except OSError:
             return None
 

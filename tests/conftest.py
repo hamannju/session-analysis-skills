@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -95,3 +96,24 @@ def synthetic_layout(tmp_path: Path) -> SimpleNamespace:
         notes=notes,
         repo_root=repo_root,
     )
+
+
+def make_symlink_or_skip(
+    link: Path,
+    target: Path,
+    *,
+    target_is_directory: bool | None = None,
+) -> None:
+    """Create a symlink, or skip cleanly on Windows without Developer Mode / Admin privileges."""
+    is_dir = target.is_dir() if target_is_directory is None else target_is_directory
+    try:
+        os.symlink(target, link, target_is_directory=is_dir)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Symlink creation requires Developer Mode or Administrator privileges on Windows")
+        raise
+
+
+@pytest.fixture
+def make_symlink() -> Callable[..., None]:
+    return make_symlink_or_skip

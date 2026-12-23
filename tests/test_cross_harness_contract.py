@@ -147,7 +147,7 @@ def _build_hermetic_stores(tmp_path: Path) -> dict[str, Any]:
     )
     con.execute(
         "INSERT INTO conversation_summaries VALUES (?,?,?,2,?,?, 'IDLE','cli','','',0,?,1)",
-        (agy_sid, "Cross Contract", "", TS, json.dumps([f"file://{proj}"]), TS),
+        (agy_sid, "Cross Contract", "", TS, json.dumps([proj.as_uri()]), TS),
     )
     con.commit()
     con.close()

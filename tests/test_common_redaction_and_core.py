@@ -161,7 +161,7 @@ def test_tier2_single_record_suppression_only_on_explicit_disclosures() -> None:
         assert r == expected_reason
 
 
-def test_layer0_store_firewall_blocks_raw_symlinks_and_sentinels(tmp_path: Path) -> None:
+def test_layer0_store_firewall_blocks_raw_symlinks_and_sentinels(tmp_path: Path, make_symlink) -> None:
     home = tmp_path / "home"
     primary = home / ".codex"
     qwen = home / ".codex-qwen4"
@@ -172,7 +172,7 @@ def test_layer0_store_firewall_blocks_raw_symlinks_and_sentinels(tmp_path: Path)
     for d in (primary, qwen, pii_dir, sentinel_dir):
         (d / "sessions").mkdir(parents=True)
     (sentinel_dir / ".no-cloud-analysis").write_text("do not analyze\n", encoding="utf-8")
-    symlink_escape.symlink_to(pii_dir)
+    make_symlink(symlink_escape, pii_dir)
 
     assert is_blocked_store_path(pii_dir)
     assert is_blocked_store_path(symlink_escape)  # resolved symlink blocked!
@@ -453,18 +453,18 @@ def test_other_user_home_firewall_fails_closed_when_env_unset(monkeypatch: pytes
     assert is_blocked_store_path("/home/shared/public-repo") is False
 
 
-def test_redaction_symlink_sentinel_redos_and_benign_cli_flags(tmp_path: Path) -> None:
+def test_redaction_symlink_sentinel_redos_and_benign_cli_flags(tmp_path: Path, make_symlink) -> None:
     # 1. Symlink bypass: safe filename pointing to `.env` or `auth.json` MUST be blocked.
     env_file = tmp_path / ".env"
     env_file.write_text("SECRET=1\n", encoding="utf-8")
     link_to_env = tmp_path / "safe_rollout.jsonl"
-    link_to_env.symlink_to(env_file)
+    make_symlink(link_to_env, env_file)
     assert is_blocked_file_path(link_to_env) is True
 
     auth_file = tmp_path / "auth.json"
     auth_file.write_text("{}\n", encoding="utf-8")
     link_to_auth = tmp_path / "normal.jsonl"
-    link_to_auth.symlink_to(auth_file)
+    make_symlink(link_to_auth, auth_file)
     assert is_blocked_file_path(link_to_auth) is True
 
     # 2. Subdir + `.no-cloud-analysis` ancestor sentinel helper.
@@ -482,7 +482,7 @@ def test_redaction_symlink_sentinel_redos_and_benign_cli_flags(tmp_path: Path) -
     safe_file.write_text("{}\n", encoding="utf-8")
 
     escape_link = safe_dir / "escape.jsonl"
-    escape_link.symlink_to(nested_file)
+    make_symlink(escape_link, nested_file)
 
     assert is_blocked_or_sentinel_path(nested_file, stop_at=root) is True
     assert is_blocked_or_sentinel_path(nested_dir, stop_at=root) is True
@@ -910,3 +910,49 @@ def test_io_safe_surrogates_wal_no_pollution_and_dst_gap_rejection(tmp_path: Pat
         tz_name="Europe/Berlin",
     )
     assert (win_amb.end_exclusive_utc - win_amb.start_utc).total_seconds() == 3600
+
+
+def test_sidecar_cache_and_archive_isolate_tempdir_inside_home_windows_layout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulate Windows where `tempfile.gettempdir()` lives inside `Path.home()`."""
+    import tempfile
+    from session_analysis_common.archive import resolve_archive_root
+
+    fake_home = tmp_path / "Users" / "dev"
+    fake_temp = fake_home / "AppData" / "Local" / "Temp"
+    temp_store = fake_temp / "pytest-run" / ".codex"
+    real_store = fake_home / ".codex"
+    real_archive = fake_home / ".local" / "share" / "session-archive"
+    temp_home = fake_temp / "pytest-home"
+    temp_archive = temp_home / ".local" / "share" / "session-archive"
+
+    for d in (temp_store, real_store, real_archive, temp_archive):
+        d.mkdir(parents=True)
+
+    monkeypatch.delenv("SESSION_ANALYSIS_CACHE_PATH", raising=False)
+    monkeypatch.delenv("SESSION_ANALYSIS_NO_CACHE", raising=False)
+    monkeypatch.delenv("SESSION_ARCHIVE_DIR", raising=False)
+    monkeypatch.delenv("SESSION_ANALYSIS_NO_ARCHIVE", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(fake_temp))
+
+    # 1. Temp fixture under `%USERPROFILE%\AppData\Local\Temp` MUST NOT activate real `~/.cache`.
+    with SidecarIndexCache(harness="codex", store_root=temp_store) as tmp_cache:
+        assert not tmp_cache.active
+    assert not (fake_home / ".cache" / "session-analysis" / "index.sqlite").exists()
+
+    # 2. Real store directly under `$HOME` (outside temp dir) DOES activate cache normally.
+    with SidecarIndexCache(harness="codex", store_root=real_store) as real_cache:
+        assert real_cache.active
+        assert real_cache.db_path == fake_home / ".cache" / "session-analysis" / "index.sqlite"
+
+    # 3. `resolve_archive_root` without explicit `home` MUST ignore temp stores inside `$HOME`.
+    assert resolve_archive_root(store_root=temp_store) is None
+    assert resolve_archive_root(store_root=real_store) == real_archive
+
+    # 4. Explicit synthetic `home` inside temp dir still discovers that synthetic home's archive.
+    assert resolve_archive_root(store_root=temp_home / ".codex", home=temp_home) == temp_archive

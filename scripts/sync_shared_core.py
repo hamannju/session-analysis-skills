@@ -69,7 +69,7 @@ def sync_or_check(*, check: bool) -> int:
         for src in source_files:
             expected_bytes = render_synced_content(src.read_bytes())
             dst = target_dir / src.name
-            if dst.is_file() and dst.read_bytes() == expected_bytes:
+            if dst.is_file() and dst.read_bytes().replace(b"\r\n", b"\n") == expected_bytes:
                 continue
             if check:
                 drifts.append(f"drift: {dst.relative_to(REPO_ROOT)}")

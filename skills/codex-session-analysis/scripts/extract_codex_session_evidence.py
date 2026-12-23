@@ -27,6 +27,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from _common import (  # noqa: E402
+    MAX_INDEXED_SEARCH_CHARS,
     ArchiveCorruptError,
     CachedFileEntry,
     SidecarIndexCache,
@@ -77,6 +78,13 @@ LOCATOR_MAX_TASKS_PER_CANDIDATE = 8
 LOCATOR_MAX_CANDIDATES = 50
 LOCATOR_MAX_MATCHLESS_CANDIDATES = 25
 CACHE_MAX_TASKS_BRIEF = 32
+_HIT_KIND_TO_CODE: dict[str, str] = {
+    "session_metadata": "M",
+    "user_message": "U",
+    "assistant_message": "A",
+    "tool_call": "T",
+}
+_CODE_TO_HIT_KIND: dict[str, str] = {code: kind for kind, code in _HIT_KIND_TO_CODE.items()}
 LOCATE_FAST_SKIP_MARKERS: tuple[bytes, ...] = (
     b'"type":"function_call_output"',
     b'"type": "function_call_output"',
@@ -1648,9 +1656,8 @@ def scan_session_file(
         else None
     )
     collect_cache = cache_out is not None
-    cache_search_parts: list[str] = []
+    cache_search_entries: list[tuple[str, str]] = []
     cache_workdirs: set[str] = set()
-    suppressed_any = False
     last_user_text: str | None = None
     last_assistant_text: str | None = None
     skip_tracker = _ScanSkipTracker()
@@ -1753,11 +1760,7 @@ def scan_session_file(
                 for v in searchable_values:
                     if not v:
                         continue
-                    if not suppressed_any:
-                        is_sup, _ = should_suppress_record(v)
-                        if is_sup:
-                            suppressed_any = True
-                    cache_search_parts.append(v)
+                    cache_search_entries.append((hit_kind, v))
 
             if lowered and (
                 match_predicate("\n".join(searchable_values))
@@ -1832,6 +1835,9 @@ def scan_session_file(
                 }
                 for t in tasks[:CACHE_MAX_TASKS_BRIEF]
             ]
+            redacted_search_text, search_line_kinds, search_redaction_trunc = (
+                _build_codex_cached_search(cache_search_entries)
+            )
             cache_out["session_id"] = inv.session_id
             cache_out["cwd"] = inv.cwd
             cache_out["min_ts_utc"] = min_ts_str
@@ -1852,10 +1858,11 @@ def scan_session_file(
                 "tasks_brief": tasks_brief,
                 "tasks_total": len(tasks),
                 "tasks_truncated": len(tasks) > CACHE_MAX_TASKS_BRIEF,
+                "search_line_kinds": search_line_kinds,
             }
-            cache_out["search_parts"] = cache_search_parts
+            cache_out["redacted_search_text"] = redacted_search_text
             cache_out["search_truncated"] = bool(
-                suppressed_any
+                search_redaction_trunc
                 or skip_tracker.malformed_count > 0
                 or skip_tracker.ts_missing_on_skip
             )
@@ -2036,6 +2043,46 @@ def _discover_codex_session_paths(
     return sorted(by_key.values(), key=lambda x: str(x))
 
 
+def _build_codex_cached_search(
+    entries: list[tuple[str, str]],
+    *,
+    max_chars: int = MAX_INDEXED_SEARCH_CHARS,
+) -> tuple[str, str, bool]:
+    """Build redacted `search_text` plus parallel 1-char-per-line hit-kind codes."""
+    out_lines: list[str] = []
+    kind_codes: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    total = 0
+    truncated = False
+    for kind, raw in entries:
+        if not raw:
+            continue
+        code = _HIT_KIND_TO_CODE.get(kind, "M")
+        key = (code, raw)
+        if key in seen:
+            continue
+        seen.add(key)
+        clean, _, suppression_reason = redact_record_text(raw)
+        if suppression_reason is not None:
+            truncated = True
+        if not clean:
+            continue
+        for line in clean.splitlines():
+            if not line:
+                continue
+            if total + len(line) + 1 > max_chars:
+                rem = max_chars - total
+                if rem > 0:
+                    out_lines.append(line[:rem])
+                    kind_codes.append(code)
+                truncated = True
+                return "\n".join(out_lines), "".join(kind_codes), truncated
+            out_lines.append(line)
+            kind_codes.append(code)
+            total += len(line) + 1
+    return "\n".join(out_lines), "".join(kind_codes), truncated
+
+
 def _inventory_from_cached_entry(
     path: Path,
     cached: CachedFileEntry,
@@ -2077,12 +2124,6 @@ def _inventory_from_cached_entry(
                 )
             )
 
-    hit_lines: list[str] = []
-    if lowered and cached.search_text:
-        for line in cached.search_text.splitlines():
-            if line and any(term in line.casefold() for term in lowered):
-                hit_lines.append(line)
-
     hit_ts = c_max or c_min
     if hit_ts is not None and hit_ts > end:
         hit_ts = end
@@ -2090,18 +2131,26 @@ def _inventory_from_cached_entry(
         hit_ts = start
 
     default_turn_id = tasks[-1].turn_id if tasks else ""
+    raw_line_kinds = meta.get("search_line_kinds")
+    line_kinds = raw_line_kinds if isinstance(raw_line_kinds, str) else ""
     locator_hits: list[LocatorHit] = []
-    for line in hit_lines:
-        low_line = line.casefold()
-        kind = (
-            "session_metadata"
-            if (
-                (cached.session_id and cached.session_id.casefold() == low_line)
-                or (cached.cwd and cached.cwd.casefold() == low_line)
-            )
-            else "message"
-        )
-        locator_hits.append(LocatorHit(hit_ts, kind, default_turn_id))
+    if lowered and cached.search_text:
+        for idx, line in enumerate(cached.search_text.splitlines()):
+            if not line or not any(term in line.casefold() for term in lowered):
+                continue
+            if idx < len(line_kinds) and line_kinds[idx] in _CODE_TO_HIT_KIND:
+                kind = _CODE_TO_HIT_KIND[line_kinds[idx]]
+            else:
+                low_line = line.casefold()
+                kind = (
+                    "session_metadata"
+                    if (
+                        (cached.session_id and cached.session_id.casefold() == low_line)
+                        or (cached.cwd and cached.cwd.casefold() == low_line)
+                    )
+                    else "message"
+                )
+            locator_hits.append(LocatorHit(hit_ts, kind, default_turn_id))
 
     metrics = ScopeMetrics(
         events=max(1, len(tasks), len(locator_hits)),
@@ -2242,6 +2291,7 @@ def build_session_inventory(
                     and not cached.search_truncated
                     and isinstance(cached.meta, dict)
                     and "first_ts_utc" in cached.meta
+                    and isinstance(cached.meta.get("search_line_kinds"), str)
                 ):
                     can_answer_from_cache = True
                     if scope_cwd_root is not None:
@@ -2359,7 +2409,12 @@ def build_session_inventory(
                     max_ts_utc=str(cache_out.get("max_ts_utc") or ""),
                     cwd=str(cache_out.get("cwd") or ""),
                     meta=cache_out.get("meta") if isinstance(cache_out.get("meta"), dict) else {},
-                    search_parts=cache_out.get("search_parts") or [],
+                    redacted_search_text=cache_out.get("redacted_search_text"),
+                    search_parts=(
+                        None
+                        if "redacted_search_text" in cache_out
+                        else (cache_out.get("search_parts") or [])
+                    ),
                     search_truncated=bool(cache_out.get("search_truncated")),
                     stat_sig=stat_sig,
                 )

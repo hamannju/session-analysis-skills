@@ -169,3 +169,41 @@ def test_all_three_collectors_succeed_on_strict_readonly_0o555_0o444_stores(tmp_
             d.chmod(0o755)
         for f in all_files:
             f.chmod(0o644)
+
+
+def test_sync_shared_core_check_tolerates_crlf_line_endings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows checkouts with `core.autocrlf=true` must not trigger false shared-core drift."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sync_shared_core_under_test", REPO_ROOT / "scripts" / "sync_shared_core.py")
+    assert spec is not None and spec.loader is not None
+    sync_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sync_mod)
+
+    fake_repo = tmp_path / "repo"
+    core_dir = fake_repo / "core" / "session_analysis_common"
+    core_dir.mkdir(parents=True)
+    src_mod = core_dir / "sample.py"
+    src_mod.write_bytes(b"VALUE = 1\r\n")
+
+    monkeypatch.setattr(sync_mod, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(sync_mod, "CORE_DIR", core_dir)
+
+    assert sync_mod.sync_or_check(check=False) == 0
+
+    # Simulate `core.autocrlf=true` converting every synced `_common/*.py` copy to CRLF.
+    for skill in sync_mod.TARGET_SKILLS:
+        dst = fake_repo / "skills" / skill / "scripts" / "_common" / "sample.py"
+        lf_bytes = dst.read_bytes()
+        assert b"\r\n" not in lf_bytes
+        dst.write_bytes(lf_bytes.replace(b"\n", b"\r\n"))
+
+    assert sync_mod.sync_or_check(check=True) == 0
+
+    # Real content drift MUST still fail `--check`.
+    tampered = fake_repo / "skills" / sync_mod.TARGET_SKILLS[0] / "scripts" / "_common" / "sample.py"
+    tampered.write_bytes(tampered.read_bytes() + b"DRIFT = 2\r\n")
+    assert sync_mod.sync_or_check(check=True) == 1

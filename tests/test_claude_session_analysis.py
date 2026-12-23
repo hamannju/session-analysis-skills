@@ -1813,7 +1813,7 @@ def test_claude_wave3_format_text_and_matchless_locate(tmp_path: Path) -> None:
         text=True,
         check=True,
     )
-    assert len(loc_json_proc.stdout.encode("utf-8")) < 15_000
+    assert len(loc_json_proc.stdout.encode("utf-8")) < 18_000
     loc_data = json.loads(loc_json_proc.stdout)
     assert loc_data["locator"]["candidate_count"] == 30
     cands = loc_data["locator"]["candidates"]

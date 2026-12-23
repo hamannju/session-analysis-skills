@@ -25,6 +25,7 @@ import os
 import random
 import re
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -209,7 +210,10 @@ class SidecarIndexCache:
             try:
                 resolved_root = store_root.expanduser().resolve(strict=False)
                 resolved_home = Path.home().resolve(strict=False)
-                if not resolved_root.is_relative_to(resolved_home):
+                resolved_tmp = Path(tempfile.gettempdir()).resolve(strict=False)
+                if not resolved_root.is_relative_to(resolved_home) or (
+                    resolved_tmp != resolved_home and resolved_root.is_relative_to(resolved_tmp)
+                ):
                     self.disabled = True
                     return
             except OSError:

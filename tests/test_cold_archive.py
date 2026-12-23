@@ -1025,7 +1025,7 @@ def test_agy_restore_dry_validation_safety_and_no_archive_delete_on_failure(tmp_
     assert not (agy_home / f1_rel).exists()
 
 
-def test_claude_restore_rejects_path_traversal_and_symlink_escape(tmp_path: Path) -> None:
+def test_claude_restore_rejects_path_traversal_and_symlink_escape(tmp_path: Path, make_symlink) -> None:
     claude_home = tmp_path / ".claude"
     archive_dir = tmp_path / "archive"
     sid = "88888888-1111-2222-3333-444444444444"
@@ -1086,7 +1086,7 @@ def test_claude_restore_rejects_path_traversal_and_symlink_escape(tmp_path: Path
     outside_dir = tmp_path / "outside_target"
     outside_dir.mkdir()
     proj.mkdir(parents=True, exist_ok=True)
-    os.symlink(outside_dir, proj / sid)
+    make_symlink(proj / sid, outside_dir)
     proc = _run(
         [
             sys.executable, str(ARCHIVER), "restore", sid,
@@ -1345,7 +1345,7 @@ def test_verify_detects_missing_files_untracked_files_and_truncated_agy_zst(tmp_
     assert after_rem["errors"] == []
 
 
-def test_cli_flag_validation_and_symlink_archive_dir(tmp_path: Path) -> None:
+def test_cli_flag_validation_and_symlink_archive_dir(tmp_path: Path, make_symlink) -> None:
     # (a) Reject --dry-run combined with --apply (exit 2)
     for cmd in (
         [sys.executable, str(ARCHIVER), "archive", "--dry-run", "--apply"],
@@ -1367,7 +1367,7 @@ def test_cli_flag_validation_and_symlink_archive_dir(tmp_path: Path) -> None:
     real_arch = tmp_path / "real_archive"
     link_arch = tmp_path / "link_archive"
     real_arch.mkdir()
-    os.symlink(real_arch, link_arch)
+    make_symlink(link_arch, real_arch)
 
     codex_home = tmp_path / ".codex"
     sid = "50505050-2222-3333-4444-555555555555"
@@ -1400,7 +1400,7 @@ def test_cli_flag_validation_and_symlink_archive_dir(tmp_path: Path) -> None:
     assert _sha256(restored_alt) == orig_sha
 
 
-def test_fast_status_scandir_accuracy_and_format(tmp_path: Path) -> None:
+def test_fast_status_scandir_accuracy_and_format(tmp_path: Path, make_symlink) -> None:
     archive_dir = tmp_path / "archive"
     agy_home = tmp_path / ".gemini" / "antigravity-cli"
     conv_dir = agy_home / "conversations"
@@ -1427,7 +1427,7 @@ def test_fast_status_scandir_accuracy_and_format(tmp_path: Path) -> None:
         # Blocked files & symlinks MUST be excluded from sizing
         (brain_root / cid / ".env").write_text("SECRET=1\n", encoding="utf-8")
         (brain_root / cid / "hr_payroll.txt").write_text("BLOCKED\n", encoding="utf-8")
-        os.symlink(outside_big, brain_root / cid / "linked.bin")
+        make_symlink(brain_root / cid / "linked.bin", outside_big)
 
         session_bytes = tfile.stat().st_size + art.stat().st_size
         age = 45 if idx < 5 else 2

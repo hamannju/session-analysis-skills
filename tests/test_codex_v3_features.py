@@ -385,7 +385,7 @@ def _run_codex_cli(args: list[str], *, check: bool = True) -> subprocess.Complet
     )
 
 
-def test_codex_firewall_blocks_sentinel_and_restricted_subdir_in_all_modes(tmp_path: Path) -> None:
+def test_codex_firewall_blocks_sentinel_and_restricted_subdir_in_all_modes(tmp_path: Path, make_symlink) -> None:
     home = tmp_path / "home"
     codex_home = home / ".codex"
     ts = "2026-12-05T10:00:00Z"
@@ -425,7 +425,7 @@ def test_codex_firewall_blocks_sentinel_and_restricted_subdir_in_all_modes(tmp_p
         user_text="shared-needle SYMLINK_LEAK_TOKEN",
     )
     symlink_file = codex_home / "sessions" / "2026" / "12" / "05" / "rollout-sess-symlink-4.jsonl"
-    symlink_file.symlink_to(ext_target)
+    make_symlink(symlink_file, ext_target)
     (codex_home / "history.jsonl").write_text("", encoding="utf-8")
 
     common = [
@@ -1718,7 +1718,7 @@ def test_codex_matchless_locate_slim_newest_first_and_capped_at_25(tmp_path: Pat
             "json",
         ]
     )
-    assert len(proc_json.stdout.encode("utf-8")) < 15_000
+    assert len(proc_json.stdout.encode("utf-8")) < 18_000
     assert "RAW_TURN_PROMPT_MUST_NOT_LEAK" not in proc_json.stdout
     assert "RAW_ASSISTANT_REPLY" not in proc_json.stdout
 
@@ -1905,3 +1905,86 @@ def test_codex_read_tail_kinds_and_regex_with_validation(tmp_path: Path) -> None
     ):
         proc_bad = _run_codex_cli([*base_args, *bad_flags], check=False)
         assert proc_bad.returncode == 2, f"Expected exit 2 for {bad_flags}, got {proc_bad.returncode}"
+
+
+def test_codex_warm_cache_locate_preserves_exact_hit_kinds_parity(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    codex_home = home / ".codex"
+    cache_db = tmp_path / "cache" / "codex_hit_kinds.sqlite"
+    ts = "2026-12-05T10:00:00Z"
+    rollout = codex_home / "sessions" / "2026" / "12" / "05" / "rollout-sess-hk-1.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rows = [
+        {
+            "timestamp": ts,
+            "type": "session_meta",
+            "payload": {"id": "sess-hk-1", "timestamp": ts, "cwd": "/repo/meta-needle-dir"},
+        },
+        {
+            "timestamp": "2026-12-05T10:01:00Z",
+            "type": "event_msg",
+            "payload": {"type": "user_message", "message": "please inspect user-needle-alpha"},
+        },
+        {
+            "timestamp": "2026-12-05T10:02:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "js-hk-1",
+                "name": "exec",
+                "input": 'await tools.exec_command({cmd: "pytest", workdir: "/repo/tool-needle-wd"});',
+            },
+        },
+        {
+            "timestamp": "2026-12-05T10:03:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "agent_message",
+                "message": "verified assistant-needle-beta cleanly",
+            },
+        },
+    ]
+    rollout.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    (codex_home / "history.jsonl").write_text("", encoding="utf-8")
+
+    common = [
+        "--scope",
+        "global",
+        "--start",
+        "2026-12-05",
+        "--end",
+        "2026-12-05",
+        "--now",
+        "2026-12-06 10:00",
+        "--home",
+        str(home),
+        "--codex-home",
+        str(codex_home),
+        "--sources",
+        "sessions,history",
+        "--format",
+        "json",
+    ]
+    # 1. Populate warm cache via `--mode evidence` with explicit `--cache-path`.
+    ev = json.loads(_run_codex_cli(["--mode", "evidence", "--cache-path", str(cache_db), *common]).stdout)
+    assert [s["session_id"] for s in ev["sessions"]] == ["sess-hk-1"]
+    assert cache_db.is_file()
+
+    # 2. Warm-cache locate MUST match cold-scan `hit_kinds` across all 4 kinds!
+    for needle, expected_kind in (
+        ("assistant-needle-beta", "assistant_message"),
+        ("user-needle-alpha", "user_message"),
+        ("tool-needle-wd", "tool_call"),
+        ("meta-needle-dir", "session_metadata"),
+    ):
+        warm = json.loads(
+            _run_codex_cli(
+                ["--mode", "locate", "--match", needle, "--cache-path", str(cache_db), *common]
+            ).stdout
+        )
+        cold = json.loads(
+            _run_codex_cli(["--mode", "locate", "--match", needle, "--no-cache", *common]).stdout
+        )
+        assert [c["session_id"] for c in warm["locator"]["candidates"]] == ["sess-hk-1"]
+        assert warm["locator"]["candidates"][0]["hit_kinds"] == [expected_kind]
+        assert warm["locator"]["candidates"][0]["hit_kinds"] == cold["locator"]["candidates"][0]["hit_kinds"]

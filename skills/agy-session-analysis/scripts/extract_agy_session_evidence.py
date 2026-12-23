@@ -403,18 +403,74 @@ def parse_iso_utc(raw: str | None) -> datetime.datetime | None:
     return parse_iso_timestamp(raw, allow_naive_utc=True, epoch_unit="auto")
 
 
+_WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_WIN_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
+_WIN_UNC_RE = re.compile(r"^(?:\\\\|//)[^\\/]+[\\/][^\\/]+")
+
+
+def _is_windows_style_path(raw: str) -> bool:
+    return bool(_WIN_DRIVE_ROOT_RE.match(raw) or _WIN_UNC_RE.match(raw))
+
+
+def _is_absolute_path_like(raw: str) -> bool:
+    return (
+        raw.startswith("/")
+        or bool(_WIN_DRIVE_ABS_RE.match(raw))
+        or bool(_WIN_UNC_RE.match(raw))
+    )
+
+
+def _normalize_compare_path(raw: str) -> str:
+    s = raw.strip().replace("\\", "/")
+    if len(s) >= 3 and s[0] == "/" and s[1].isalpha() and s[2] == ":" and (len(s) == 3 or s[3] == "/"):
+        s = s[1:]
+    if len(s) == 2 and s[0].isalpha() and s[1] == ":":
+        return s + "/"
+    if s.startswith("//"):
+        prefix = "//"
+        rest = re.sub(r"/+", "/", s[2:])
+        s = prefix + rest
+    else:
+        s = re.sub(r"/+", "/", s)
+    if s == "/":
+        return "/"
+    if len(s) == 3 and s[0].isalpha() and s[1:] == ":/":
+        return s
+    return s.rstrip("/")
+
+
 def uri_to_path(uri: str) -> str:
-    if uri.startswith("file://"):
-        return unquote(urlparse(uri).path)
-    return uri
+    if not uri.startswith("file://"):
+        return uri
+    parsed = urlparse(uri)
+    netloc = unquote(parsed.netloc or "")
+    path = unquote(parsed.path or "")
+    # Malformed Windows URI where drive landed in netloc: file://C:\Users\... or file://C:/Users/...
+    if len(netloc) >= 2 and netloc[0].isalpha() and netloc[1] == ":":
+        combined = f"{netloc}{path}".replace("\\", "/")
+        return combined + "/" if len(combined) == 2 else combined
+    # UNC URI: file://server/share/path (ignore localhost)
+    if netloc and netloc.lower() != "localhost":
+        return f"//{netloc}{path}".replace("\\", "/")
+    norm = path.replace("\\", "/")
+    if len(norm) >= 3 and norm[0] == "/" and norm[1].isalpha() and norm[2] == ":" and (len(norm) == 3 or norm[3] == "/"):
+        return norm[1:]
+    return norm
 
 
 def path_is_under(candidate: str, root: str) -> bool:
-    c = candidate.rstrip("/")
-    r = root.rstrip("/")
+    c = _normalize_compare_path(candidate)
+    r = _normalize_compare_path(root)
     if not c or not r:
         return False
-    return c == r or c.startswith(r + "/")
+    if os.name == "nt" or _is_windows_style_path(c) or _is_windows_style_path(r):
+        c = c.casefold()
+        r = r.casefold()
+    if c == r:
+        return True
+    if r.endswith("/"):
+        return c.startswith(r)
+    return c.startswith(r + "/")
 
 
 def open_ro_summaries(
@@ -549,7 +605,7 @@ def _extract_tool_touched_paths(tc: dict[str, Any]) -> list[str]:
             "workdir",
         ):
             val = args_obj.get(key)
-            if isinstance(val, str) and val.startswith("/"):
+            if isinstance(val, str) and _is_absolute_path_like(val):
                 paths.append(val)
     return paths
 

@@ -783,7 +783,8 @@ def test_private_output_is_atomic_and_mode_0600_under_umask_022(
     finally:
         os.umask(previous_umask)
 
-    assert stat.S_IMODE(output.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(output.stat().st_mode) == 0o600
     assert json.loads(output.read_text(encoding="utf-8")) == {"synthetic": True}
     assert list(tmp_path.glob(".evidence.json.*.tmp")) == []
 
